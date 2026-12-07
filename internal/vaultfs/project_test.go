@@ -422,7 +422,7 @@ func TestCoarseStatusQuoteAndLogLine(t *testing.T) {
 	if got := LogLine(fixedNow, "review · PR #12"); got != "**2026-12-07T10:00:00Z** — coder: review · PR #12" {
 		t.Fatalf("LogLine = %q", got)
 	}
-	for _, r := range []string{BlockedBudget, BlockedTime, BlockedTests, BlockedUnsafe, BlockedNothing, BlockedError} {
+	for _, r := range []string{BlockedBudget, BlockedTime, BlockedTests, BlockedUnsafe, BlockedNothing, BlockedError, BlockedTurns} {
 		if !ValidBlockedReason(r) {
 			t.Fatalf("%s should be a reason", r)
 		}

@@ -59,12 +59,13 @@ const (
 	BlockedUnsafe  = "unsafe"
 	BlockedNothing = "nothing"
 	BlockedError   = "error"
+	BlockedTurns   = "turns" // the engine's turn cap, the second guard against loops
 )
 
-// ValidBlockedReason reports whether r is one of the six reasons.
+// ValidBlockedReason reports whether r is one of the seven reasons.
 func ValidBlockedReason(r string) bool {
 	switch r {
-	case BlockedBudget, BlockedTime, BlockedTests, BlockedUnsafe, BlockedNothing, BlockedError:
+	case BlockedBudget, BlockedTime, BlockedTests, BlockedUnsafe, BlockedNothing, BlockedError, BlockedTurns:
 		return true
 	}
 	return false

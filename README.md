@@ -11,10 +11,13 @@ Design: [scheff-of-staff/docs/coding-agent.md](https://github.com/scheff-of-staf
 
 **Status: phase C1 (service and sandbox) in progress.** What exists:
 the coding project in the vault with its states, the repository
-allowlist and limits, the propose/approve API, and the sandbox (below):
-clone, engine, bundle and checks behind an API of its own. Approving a
-task records the approval; the service's run step (the LiteLLM key, the
-call to the sandbox, GitHub) is not built yet, and `/healthz` says so.
+allowlist and limits, the propose/approve API, the sandbox (below) and
+the run step: a LiteLLM key per run, the call to the sandbox, the bundle
+check, the push and the draft pull request through a GitHub App. Not
+yet: the egress proxy, the hub's compose profile and deploy, and a
+release. Until the gateway, the sandbox and the GitHub App are
+configured the service takes proposals and approvals, runs nothing, and
+says so in its log and on `/healthz`.
 
 ---
 
@@ -32,7 +35,7 @@ call to the sandbox, GitHub) is not built yet, and `/healthz` says so.
 | `awaiting-input` | the engine asked a question (C3); the slot is released, the workspace kept |
 | `pushing` | bundle received and checked; pushing `coder/<slug>` and opening the draft PR |
 | `review` | the draft pull request is open; the operator's turn |
-| `blocked` | stopped: `blocked_reason` is `budget`, `time`, `tests`, `unsafe`, `nothing` or `error`; the branch is pushed if there were commits |
+| `blocked` | stopped: `blocked_reason` is `budget`, `time`, `turns`, `tests`, `unsafe`, `nothing` or `error`; the branch is pushed if there were commits (never for `unsafe`) |
 | `failed` | the service itself failed; the reason is in the Log |
 | `done` | closed by the operator (C3: when the PR is merged or closed) |
 
@@ -41,14 +44,39 @@ the pull request link. Never a diff, never the prompt, never model output.
 The coarse `status` every other Scheff tool reads is derived: `blocked`
 and `failed` are `paused`, `done` is `done`, everything else `active`.
 
-**One run** (when the run step lands): the service mints a LiteLLM
-virtual key with the project's budget, starts the run on the sandbox,
-which clones the public repository through an egress proxy, removes the
-remote and runs the engine headless with a tool allowlist; the sandbox
-hands back a git bundle, the service checks it (deny paths, size, the
-final check command), pushes `coder/<slug>` with a GitHub App token and
-opens a draft pull request. The design has the full flow and the
-security model.
+**One run.** The service mints a LiteLLM virtual key with the
+project's budget (`max_budget`; it expires 15 minutes after the time
+limit and is deleted when the run ends), starts the run on the sandbox,
+which clones the public repository through the egress proxy, removes
+the remote and runs the engine headless with a tool allowlist; the
+sandbox hands back a git bundle, the service applies it onto a fresh
+clone of the base branch and checks it (every commit descends from the
+base, no deny path, not too many files), pushes `coder/<slug>` with a
+GitHub App installation token and opens a draft pull request. The spend
+comes from the gateway (`/key/info`), the engine's own estimate when the
+gateway has not recorded it yet. Each run writes
+`04_Projects/<slug>/coding/summary.md`: outcome, pull request, commits
+and files, the engine's event counts and denied tool calls, the checks
+with the output of the failed ones, and the engine's closing message,
+marked as model output. The pull request's description is that closing
+message plus a fixed footer naming the run; it, too, is model output.
+
+What ends a run and where the project lands:
+
+| Outcome | State |
+|---|---|
+| the engine finished, the checks passed | `review`: pushed, draft PR open |
+| the engine finished, a check failed | `blocked: tests`: pushed, no PR |
+| the budget or the time ran out, or the engine hit its turn cap | `blocked: budget` / `time` / `turns`: pushed when there were commits, no PR |
+| a commit touches a deny path or the diff is too large | `blocked: unsafe`: nothing pushed |
+| no commits | `blocked: nothing` |
+| the gateway, the sandbox or GitHub failed on the service's side | `failed`, with the step in the Log; a branch already pushed stays |
+
+A run interrupted by a service restart is marked `failed` when the
+service starts again (a project in `preparing`, `working` or `pushing`
+cannot be live then); its sandbox run is left for inspection and the key
+expires on its own. Approve the project again to rerun it. The design has the full flow and the security
+model.
 
 ## The project file
 
@@ -100,6 +128,16 @@ Environment (see [config.example.env](config.example.env)):
 | `CODER_DASHBOARD_TOKEN` | | the dashboard's token: propose, approve, tasks; must differ from `CODER_TOKEN` |
 | `CODER_VAULT_PATH` | `/vault/ScheffVault` | the vault root |
 | `CODER_CONFIG` | `/config/coder.json` | the settings file below |
+| `CODER_LITELLM_URL`, `CODER_LITELLM_KEY` | `http://litellm:4000`, | the gateway and a key allowed to mint keys (`/key/generate`, `/key/info`, `/key/delete`) |
+| `CODER_SANDBOX_URL`, `CODER_SANDBOX_TOKEN` | `http://scheff-coder-sandbox:8081`, | the sandbox and its `X-Sandbox-Token` |
+| `CODER_GITHUB_APP_ID`, `CODER_GITHUB_INSTALLATION_ID` | | the GitHub App (Contents and Pull requests read/write, Metadata read) and its installation on the repositories |
+| `CODER_GITHUB_APP_KEY` or `CODER_GITHUB_APP_KEY_FILE` | | the App's private key, PEM (newlines may be `\n`) or base64, or a file holding it |
+| `CODER_GITHUB_API`, `CODER_GIT_HOST` | `https://api.github.com`, `https://github.com` | where to talk to GitHub; the service clones the base and pushes through `CODER_GIT_HOST` |
+| `CODER_WORK` | `/tmp/scheff-coder` | where bundles are applied before the push; emptied after every run |
+
+The run step is on only when the gateway key, the sandbox token and the
+GitHub App (id, installation id, key) are all set. A key that is set but
+unreadable stops the service: a misconfiguration must not pass quietly.
 
 Settings file (see [coder.example.json](coder.example.json)), rendered
 by the deploy from the hub's settings and mounted read-only, so the
@@ -129,7 +167,7 @@ dashboard's). Answers are JSON.
 | `POST /propose` `{"title","repo","prompt","slug"?,"base"?,"budget_usd"?,"time_limit_min"?}` | validates against the allowlist and the ceilings, writes the project file; `201` with the slug (derived from the title when not given), `400` on a bad proposal, `409` when the slug exists |
 | `POST /approve` `{"slug"}` | `proposed` → `approved`; `200` `{"queued": …}`, `404` unknown, `409` when not `proposed` |
 | `GET /tasks` | every coding project: slug, title, states, repository, branch, budget and spend, limits, timestamps, PR, blocked reason; never the prompt |
-| `GET /healthz` | `ok`, `version`, `running`, `pending`, `max_runs`, `model`, `repos`, `sandbox` |
+| `GET /healthz` | `ok`, `version`, `running`, `pending`, `max_runs`, `model`, `repos`, `sandbox` (`unconfigured`, `unreachable`, or the sandbox's engine version and slots) |
 
 Prompts are 20 to 4000 characters; a base branch is a plain branch name
 and never one of the agent's own (`coder/…`).
@@ -211,6 +249,11 @@ mkdir -p /tmp/vault/04_Projects
 CODER_ALLOW_NO_TOKEN=1 CODER_VAULT_PATH=/tmp/vault CODER_CONFIG=coder.example.json ./scheff-coder
 ```
 
+That takes proposals and approvals and runs nothing. For runs, add the
+gateway, the sandbox and the GitHub App from the table above; the test
+suite exercises the whole run against a fake gateway, a fake GitHub and
+a fake engine (`go test ./internal/runner/`).
+
 The sandbox, with the `claude` already on your PATH and no proxy:
 
 ```
@@ -227,7 +270,10 @@ push, and reaches the internet only through an allowlisting proxy; the
 engine runs with a tool allowlist and an environment built from scratch;
 the service refuses to push a diff that touches a deny path, and pushes
 only `coder/<slug>`, never force; `main` is protected on every
-repository the agent may touch. Logs carry metadata only.
+repository the agent may touch. GitHub tokens are minted per push, live
+an hour, travel to git as an environment-passed header and never on a
+command line; errors from GitHub and the gateway are scrubbed of
+anything token-shaped before they are logged. Logs carry metadata only.
 
 ## Layout
 
@@ -239,6 +285,12 @@ internal/config/           coder.json: allowlist, limits, deny paths, proposal v
 internal/queue/            approved projects to the runner, max_runs at a time
 internal/api/              the service's HTTP handlers
 internal/sandbox/          the run: engine command line and environment, stream parsing, workspace (clone, bundle, checks), run manager, HTTP handlers, engine install
+internal/sandbox/sandboxtest/  a fake engine and a file:// repository fixture for tests
+internal/sandboxclient/    the service's client for the sandbox API
+internal/litellm/          virtual keys: generate, spend, delete
+internal/github/           the GitHub App: JWT, installation token, draft pull request, push auth header
+internal/bundle/           apply a bundle onto a fresh clone, check it (ancestry, deny paths, size), push coder/<slug>
+internal/runner/           one run end to end, and the summary it writes
 ```
 
 ## Checks and CI

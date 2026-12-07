@@ -52,8 +52,9 @@ type Manager struct {
 	Transcripts  string        // folder for the engine's full stream; empty keeps none
 	Logger       *slog.Logger
 	Now          func() time.Time
-
-	minute time.Duration // the time limit's unit; tests shorten it
+	// TimeUnit is the unit of a run's time limit: a minute, unless a test
+	// shortens it.
+	TimeUnit time.Duration
 
 	mu   sync.Mutex
 	runs map[string]*Run
@@ -121,8 +122,8 @@ func (m *Manager) log() *slog.Logger {
 }
 
 func (m *Manager) unit() time.Duration {
-	if m.minute > 0 {
-		return m.minute
+	if m.TimeUnit > 0 {
+		return m.TimeUnit
 	}
 	return time.Minute
 }
@@ -329,6 +330,10 @@ func (m *Manager) run(ctx context.Context, r *Run) {
 	gitEnv := GitEnv(m.Engine, home)
 	prep, err := m.Work.Prepare(ctx, slug, m.Engine.CloneURL(r.spec.Repo), r.spec.Base, r.spec.Branch, gitEnv)
 	if err != nil {
+		if ctx.Err() != nil { // stopped while cloning
+			m.finish(r, ReasonStopped, "")
+			return
+		}
 		m.finish(r, ReasonError, "clone: "+err.Error())
 		return
 	}

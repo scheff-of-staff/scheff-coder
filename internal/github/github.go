@@ -1,0 +1,259 @@
+// Package github speaks to GitHub as the coding agent's GitHub App: an
+// installation token per push, scoped to one repository and alive for an
+// hour, and a draft pull request at the end of a run. The App's private
+// key never leaves the service; tokens are not stored.
+package github
+
+import (
+	"bytes"
+	"context"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// ErrGitHub wraps every answer that is not what was asked for.
+var ErrGitHub = errors.New("github")
+
+// App is the installed GitHub App.
+type App struct {
+	ID             string
+	InstallationID string
+	Key            *rsa.PrivateKey
+	BaseURL        string // https://api.github.com unless a test says otherwise
+	HTTP           *http.Client
+	Now            func() time.Time
+	UserAgent      string
+}
+
+// Token is an installation token.
+type Token struct {
+	Value     string
+	ExpiresAt time.Time
+}
+
+// PullRequest is what the service opens: always a draft, always from a
+// branch of the agent's own.
+type PullRequest struct {
+	Title string
+	Head  string
+	Base  string
+	Body  string
+}
+
+// Created is the opened pull request.
+type Created struct {
+	Number int
+	URL    string
+}
+
+var repoRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}$`)
+
+// ParseKey reads the App's private key as a secrets store may deliver it:
+// PEM (PKCS#1 or PKCS#8), the same with the line breaks written as "\n",
+// or the PEM base64-encoded as one line.
+func ParseKey(text string) (*rsa.PrivateKey, error) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return nil, errors.New("github app key: empty")
+	}
+	if !strings.Contains(text, "-----BEGIN") {
+		raw, err := base64.StdEncoding.DecodeString(text)
+		if err != nil {
+			return nil, errors.New("github app key: neither PEM nor base64 PEM")
+		}
+		text = string(raw)
+	}
+	text = strings.ReplaceAll(text, `\n`, "\n")
+	block, _ := pem.Decode([]byte(text))
+	if block == nil {
+		return nil, errors.New("github app key: no PEM block")
+	}
+	switch block.Type {
+	case "RSA PRIVATE KEY":
+		key, err := x509.ParsePKCS1PrivateKey(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("github app key: %w", err)
+		}
+		return key, nil
+	case "PRIVATE KEY":
+		k, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("github app key: %w", err)
+		}
+		key, ok := k.(*rsa.PrivateKey)
+		if !ok {
+			return nil, errors.New("github app key: not an RSA key")
+		}
+		return key, nil
+	}
+	return nil, fmt.Errorf("github app key: unexpected PEM block %q", block.Type)
+}
+
+// JWT is the App's own token: RS256, issued by the App id, valid nine
+// minutes, with a minute of clock slack.
+func (a *App) JWT() (string, error) {
+	if a.Key == nil || a.ID == "" {
+		return "", errors.New("github app: id and key are required")
+	}
+	now := a.now()
+	header, _ := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT"})
+	claims, _ := json.Marshal(map[string]any{"iss": a.ID, "iat": now.Unix() - 60, "exp": now.Unix() + 9*60})
+	signing := base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(claims)
+	sum := sha256.Sum256([]byte(signing))
+	sig, err := rsa.SignPKCS1v15(rand.Reader, a.Key, crypto.SHA256, sum[:])
+	if err != nil {
+		return "", err
+	}
+	return signing + "." + base64.RawURLEncoding.EncodeToString(sig), nil
+}
+
+// InstallationToken mints a token for one repository with the three
+// permissions the agent needs: contents and pull requests to write,
+// metadata to read.
+func (a *App) InstallationToken(ctx context.Context, repo string) (Token, error) {
+	if !repoRe.MatchString(repo) {
+		return Token{}, errors.New("github: repository must be owner/name")
+	}
+	if a.InstallationID == "" {
+		return Token{}, errors.New("github app: installation id is required")
+	}
+	jwt, err := a.JWT()
+	if err != nil {
+		return Token{}, err
+	}
+	_, name, _ := strings.Cut(repo, "/")
+	body := map[string]any{
+		"repositories": []string{name},
+		"permissions":  map[string]string{"contents": "write", "pull_requests": "write", "metadata": "read"},
+	}
+	var out struct {
+		Token     string    `json:"token"`
+		ExpiresAt time.Time `json:"expires_at"`
+	}
+	if err := a.do(ctx, "Bearer "+jwt, http.MethodPost, "/app/installations/"+a.InstallationID+"/access_tokens", body, &out, nil); err != nil {
+		return Token{}, err
+	}
+	if out.Token == "" {
+		return Token{}, fmt.Errorf("%w: access_tokens answered without a token", ErrGitHub)
+	}
+	return Token{Value: out.Token, ExpiresAt: out.ExpiresAt}, nil
+}
+
+// CreateDraftPR opens a draft pull request from a coder/ branch.
+func (a *App) CreateDraftPR(ctx context.Context, token, repo string, pr PullRequest) (Created, error) {
+	if !repoRe.MatchString(repo) {
+		return Created{}, errors.New("github: repository must be owner/name")
+	}
+	if !strings.HasPrefix(pr.Head, "coder/") {
+		return Created{}, errors.New("github: a pull request comes from a coder/ branch only")
+	}
+	if token == "" || pr.Title == "" || pr.Base == "" {
+		return Created{}, errors.New("github: token, title and base are required")
+	}
+	body := map[string]any{"title": pr.Title, "head": pr.Head, "base": pr.Base, "body": pr.Body, "draft": true}
+	var out struct {
+		Number int    `json:"number"`
+		URL    string `json:"html_url"`
+	}
+	if err := a.do(ctx, "Bearer "+token, http.MethodPost, "/repos/"+repo+"/pulls", body, &out, []string{token}); err != nil {
+		return Created{}, err
+	}
+	if out.Number == 0 {
+		return Created{}, fmt.Errorf("%w: pulls answered without a number", ErrGitHub)
+	}
+	return Created{Number: out.Number, URL: out.URL}, nil
+}
+
+// PushAuthHeader is the http.extraheader value that lets git push with an
+// installation token, so the token travels in the environment, not on a
+// command line or in a remote URL.
+func PushAuthHeader(token string) string {
+	return "AUTHORIZATION: basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+token))
+}
+
+func (a *App) do(ctx context.Context, auth, method, path string, body, out any, secrets []string) error {
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	base := a.BaseURL
+	if base == "" {
+		base = "https://api.github.com"
+	}
+	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(base, "/")+path, bytes.NewReader(raw))
+	if err != nil {
+		return fmt.Errorf("%w: %s %s: %v", ErrGitHub, method, path, scrub(err.Error(), secrets))
+	}
+	req.Header.Set("Authorization", auth)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("Content-Type", "application/json")
+	ua := a.UserAgent
+	if ua == "" {
+		ua = "scheff-coder"
+	}
+	req.Header.Set("User-Agent", ua)
+	res, err := a.client().Do(req)
+	if err != nil {
+		return fmt.Errorf("%w: %s %s: %v", ErrGitHub, method, path, scrub(err.Error(), secrets))
+	}
+	defer res.Body.Close()
+	answer, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if res.StatusCode < 200 || res.StatusCode > 299 {
+		return fmt.Errorf("%w: %s %s answered %d: %s", ErrGitHub, method, path, res.StatusCode, scrub(cut(string(answer), 200), secrets))
+	}
+	if out != nil {
+		if err := json.Unmarshal(answer, out); err != nil {
+			return fmt.Errorf("%w: %s %s answered with something other than JSON", ErrGitHub, method, path)
+		}
+	}
+	return nil
+}
+
+func (a *App) client() *http.Client {
+	if a.HTTP != nil {
+		return a.HTTP
+	}
+	return &http.Client{Timeout: 30 * time.Second}
+}
+
+func (a *App) now() time.Time {
+	if a.Now != nil {
+		return a.Now()
+	}
+	return time.Now()
+}
+
+// tokenRe spots GitHub's token shapes, so an answer that echoes one never
+// reaches a log.
+var tokenRe = regexp.MustCompile(`\b(gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b`)
+
+func scrub(s string, secrets []string) string {
+	for _, sec := range secrets {
+		if sec != "" {
+			s = strings.ReplaceAll(s, sec, "[token]")
+		}
+	}
+	return tokenRe.ReplaceAllString(s, "[token]")
+}
+
+func cut(s string, n int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if r := []rune(s); len(r) > n {
+		return string(r[:n]) + "…"
+	}
+	return s
+}
