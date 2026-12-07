@@ -25,9 +25,10 @@ func InstallEngine(ctx context.Context, e Engine, dir, version, npm string) (str
 			return bin, nil
 		}
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(TmpDir(dir), 0o755); err != nil {
 		return "", fmt.Errorf("engine install: %w", err)
 	}
+	defer os.RemoveAll(TmpDir(dir))
 	cmd := exec.CommandContext(ctx, npm, "install", "-g", "--prefix", dir, "--no-fund", "--no-audit", enginePackage+"@"+version)
 	cmd.Dir = dir
 	cmd.Env = append(GitEnv(e, dir), "npm_config_cache="+filepath.Join(dir, ".npm"))
@@ -56,6 +57,9 @@ func ProbeEngine(e Engine) string {
 		return "unknown"
 	}
 	defer os.RemoveAll(home)
+	if err := os.Mkdir(TmpDir(home), 0o700); err != nil {
+		return "unknown"
+	}
 	cmd := exec.CommandContext(ctx, e.Binary, "--version")
 	cmd.Env = append(GitEnv(e, home), "DISABLE_AUTOUPDATER=1", "DISABLE_TELEMETRY=1", "DISABLE_ERROR_REPORTING=1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1")
 	groupKill(cmd)

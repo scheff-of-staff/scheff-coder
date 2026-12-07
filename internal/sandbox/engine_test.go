@@ -70,6 +70,23 @@ func TestAllowedTools_FilesChecksAndGitOnly(t *testing.T) {
 	}
 }
 
+func TestAllowedTools_MkdirForNewFolders(t *testing.T) {
+	// The first real run spent six turns on refused mkdir calls; a folder
+	// inside the clone is harmless in the sandbox.
+	got := AllowedTools([]string{"make check"})
+	for _, w := range []string{"Bash(mkdir)", "Bash(mkdir *)"} {
+		if !contains(got, w) {
+			t.Errorf("missing %q in %v", w, got)
+		}
+	}
+}
+
+func TestTmpDir_IsInsideTheHome(t *testing.T) {
+	if got := TmpDir("/work/reader-undo/home"); got != "/work/reader-undo/home/tmp" {
+		t.Fatalf("TmpDir = %s", got)
+	}
+}
+
 func TestArgs_HeadlessBareStreamingWithTheAllowlist(t *testing.T) {
 	args := Args(spec(), "/work/reader-undo/repo")
 	for _, flag := range []string{"--bare", "--verbose", "--no-session-persistence"} {
@@ -131,6 +148,9 @@ func TestEnv_IsExactlyWhatTheEngineNeeds(t *testing.T) {
 		"GIT_COMMITTER_NAME": "scheff-coder[bot]", "GIT_COMMITTER_EMAIL": "scheff-coder[bot]@users.noreply.github.com",
 		"GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1", "GOFLAGS": "-mod=mod", "GOTOOLCHAIN": "local",
 		"npm_config_update_notifier": "false", "npm_config_fund": "false", "npm_config_audit": "false",
+		// The run's own temp folder, on the work volume: the sandbox's /tmp
+		// is a tmpfs mounted noexec, and go test runs its binaries from here.
+		"TMPDIR": "/work/reader-undo/home/tmp", "GOTMPDIR": "/work/reader-undo/home/tmp",
 	}
 	for k, v := range want {
 		if got[k] != v {

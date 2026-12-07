@@ -96,3 +96,17 @@ func TestInstallEngine_FailsPlainly(t *testing.T) {
 		t.Errorf("probe of a missing engine = %q", got)
 	}
 }
+
+func TestInstallEngine_NpmGetsATempFolderThatExists(t *testing.T) {
+	dir := t.TempDir()
+	npm := filepath.Join(dir, "npm")
+	body := "#!/bin/sh\ntest -d \"$TMPDIR\" || { echo \"no TMPDIR $TMPDIR\" >&2; exit 1; }\n" +
+		"prefix=\"\"\nwhile [ $# -gt 0 ]; do if [ \"$1\" = \"--prefix\" ]; then prefix=\"$2\"; fi; shift; done\n" +
+		"mkdir -p \"$prefix/bin\" && printf '#!/bin/sh\\necho x\\n' > \"$prefix/bin/claude\" && chmod 755 \"$prefix/bin/claude\"\n"
+	if err := os.WriteFile(npm, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InstallEngine(context.Background(), engine(), filepath.Join(dir, "engine"), "2.1.337", npm); err != nil {
+		t.Fatal(err)
+	}
+}

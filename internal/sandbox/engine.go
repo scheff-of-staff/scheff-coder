@@ -7,6 +7,7 @@ package sandbox
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -103,8 +104,8 @@ func (s RunSpec) Validate() error {
 var gitVerbs = []string{"add", "commit", "status", "diff", "log", "show", "rm", "mv"}
 
 // AllowedTools is the engine's permission allowlist: file edits and reads,
-// the repository's own check commands, and the git verbs above. No Write
-// (a new file is an Edit with an empty old string), no web tools, no
+// the repository's own check commands, mkdir, and the git verbs above. No
+// Write (a new file is an Edit with an empty old string), no web tools, no
 // sub-agents, no other shell.
 func AllowedTools(check []string) []string {
 	out := []string{"Edit", "Read"}
@@ -115,6 +116,9 @@ func AllowedTools(check []string) []string {
 		}
 		out = append(out, "Bash("+c+")", "Bash("+c+" *)")
 	}
+	// mkdir: models reach for it before creating files in a new folder;
+	// refusing it cost the first real run six turns and nothing is gained.
+	out = append(out, "Bash(mkdir)", "Bash(mkdir *)")
 	for _, v := range gitVerbs {
 		out = append(out, "Bash(git "+v+")", "Bash(git "+v+" *)")
 	}
@@ -180,6 +184,12 @@ func backticked(cmds []string) string {
 
 func usd(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) }
 
+// TmpDir is the temp folder for everything that runs with home: inside it,
+// so on the work volume and removed with the run. The sandbox's own /tmp
+// is a tmpfs Docker mounts noexec, where go test can't run the test
+// binaries it builds. Whoever creates home creates this too.
+func TmpDir(home string) string { return filepath.Join(home, "tmp") }
+
 // baseEnv is what git and the checks run with: a path, a home, a fixed
 // locale and clock, the proxy when there is one, the commit identity and
 // toolchain switches that keep builds offline-friendly and quiet.
@@ -187,6 +197,8 @@ func baseEnv(e Engine, home string) map[string]string {
 	m := map[string]string{
 		"PATH":                       e.Path,
 		"HOME":                       home,
+		"TMPDIR":                     TmpDir(home),
+		"GOTMPDIR":                   TmpDir(home),
 		"LANG":                       "C.UTF-8",
 		"TZ":                         "UTC",
 		"GIT_AUTHOR_NAME":            e.GitName,

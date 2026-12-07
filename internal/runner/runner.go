@@ -27,7 +27,8 @@ import (
 
 const (
 	keyLifeMarginMin = 15               // the key outlives the time limit by this much: the checks, the spend read
-	spendStep        = 6 * time.Second  // the gateway writes spend in batches
+	spendStep        = 6 * time.Second  // between spend reads: the gateway writes spend in batches
+	spendSettle      = 15 * time.Second // the figure must hold this long before it's taken
 	afterStopGrace   = 10 * time.Minute // how long a stopped run may take to finish before the service gives up
 )
 
@@ -47,7 +48,9 @@ type Runner struct {
 	PollInterval time.Duration // between sandbox status reads; default 5 s
 	Margin       time.Duration // past the time limit before the service stops the run; default 5 min
 	TimeUnit     time.Duration // the time limit's unit: a minute, unless a test shortens it
-	SpendWait    time.Duration // how long to wait for the gateway's spend to appear; default 30 s
+	SpendWait    time.Duration // how long to wait for the gateway's spend to settle; 0 reads once (the service sets 60 s)
+	SpendStep    time.Duration // between reads; default 6 s
+	SpendSettle  time.Duration // how long a figure must hold before it's taken; default 15 s
 
 	Logger *slog.Logger
 	Now    func() time.Time
@@ -296,27 +299,47 @@ func (r *Runner) wait(ctx context.Context, x *run, log *slog.Logger) (sandbox.St
 	}
 }
 
-// spend reads the key's spend from the gateway, asking again for a while
-// when it still shows nothing (spend is written in batches), and falls
-// back to the engine's own estimate.
+// spend reads the key's spend from the gateway. The gateway writes spend
+// in batches, so right after a run the figure can be missing or short of
+// the final one (the first real run read $0.77 of a key stopped at $1): it
+// asks again until the figure has held still for SpendSettle, taking the
+// last one it saw at SpendWait. Without any, the engine's own estimate.
 func (r *Runner) spend(ctx context.Context, key string, st sandbox.Status) (float64, string) {
 	engineCost := 0.0
 	if st.Engine != nil && st.Engine.Result != nil {
 		engineCost = st.Engine.Result.CostUSD
 	}
+	step, settle := r.SpendStep, r.SpendSettle
+	if step <= 0 {
+		step = spendStep
+	}
+	if settle <= 0 {
+		settle = spendSettle
+	}
 	deadline := r.now().Add(r.SpendWait)
+	last, seen := 0.0, false
+	var since time.Time
 	for {
 		v, known, err := r.LiteLLM.Spend(ctx, key)
+		now := r.now()
 		if err == nil && known && (v > 0 || engineCost == 0) {
-			return v, "gateway"
+			if !seen || v != last {
+				last, seen, since = v, true, now
+			}
+			if now.Sub(since) >= settle {
+				return last, "gateway"
+			}
 		}
-		if ctx.Err() != nil || !r.now().Before(deadline) {
+		if ctx.Err() != nil || !now.Before(deadline) {
 			break
 		}
 		select {
 		case <-ctx.Done():
-		case <-time.After(spendStep):
+		case <-time.After(step):
 		}
+	}
+	if seen {
+		return last, "gateway"
 	}
 	if engineCost > 0 {
 		return engineCost, "engine estimate"

@@ -81,7 +81,7 @@ func (w Workspace) Prepare(ctx context.Context, slug, cloneURL, base, branch str
 	if err := os.RemoveAll(dir); err != nil {
 		return Prepared{}, fmt.Errorf("prepare: %w", err)
 	}
-	if err := os.MkdirAll(home, 0o700); err != nil {
+	if err := os.MkdirAll(TmpDir(home), 0o700); err != nil {
 		return Prepared{}, fmt.Errorf("prepare: %w", err)
 	}
 	if _, err := w.run(ctx, dir, env, "clone", "--quiet", "--branch", base, "--single-branch", "--", cloneURL, "repo"); err != nil {
