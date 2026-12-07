@@ -13,11 +13,11 @@ Design: [scheff-of-staff/docs/coding-agent.md](https://github.com/scheff-of-staf
 the coding project in the vault with its states, the repository
 allowlist and limits, the propose/approve API, the sandbox (below) and
 the run step: a LiteLLM key per run, the call to the sandbox, the bundle
-check, the push and the draft pull request through a GitHub App. Not
-yet: the egress proxy, the hub's compose profile and deploy, and a
-release. Until the gateway, the sandbox and the GitHub App are
-configured the service takes proposals and approvals, runs nothing, and
-says so in its log and on `/healthz`.
+check, the push and the draft pull request through a GitHub App; and the
+egress proxy (below). The hub's `coding` compose profile wires the three
+containers together. Until the gateway, the sandbox and the GitHub App
+are configured the service takes proposals and approvals, runs nothing,
+and says so in its log and on `/healthz`.
 
 ---
 
@@ -241,6 +241,37 @@ installs the pinned version into the `/engine` volume on its first
 start, through the egress proxy; the npm registry is on the allowlist.
 `/work` and `/data` are volumes too.
 
+## The egress proxy
+
+`scheff-coder-egress` is the third container and the sandbox's only way
+out. The sandbox's network is internal (no route to the internet), and
+its `HTTPS_PROXY` points here; git, Go, npm and pip honour that. The
+proxy tunnels `CONNECT host:443` when the host is on its allowlist and
+resolves to a public address, and refuses everything else: other hosts,
+other ports, plain HTTP, and a name that resolves to a loopback,
+private, link-local or carrier-range address (so an allowlisted name
+cannot be rebound onto the stack). It never terminates TLS: it sees
+hostnames and byte counts, never content.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `EGRESS_LISTEN` | `:3128` | listen address |
+| `EGRESS_ALLOW` | `github.com`, `api.github.com`, `objects.githubusercontent.com`, `proxy.golang.org`, `sum.golang.org`, `registry.npmjs.org`, `pypi.org`, `files.pythonhosted.org` | exact hostnames, comma-separated; no wildcards |
+| `EGRESS_PORTS` | `443` | ports a tunnel may open |
+| `EGRESS_DIAL_TIMEOUT_S` | `10` | upstream connect timeout |
+| `EGRESS_ALLOW_PRIVATE` | `0` | `1` lets tunnels reach non-public addresses (local development only) |
+
+`GET /healthz` on the proxy's own address answers `ok`, `version`, the
+allowlist, and counts: tunnels opened, requests refused (with the
+refused hostnames), dials that failed. Its log has one line per tunnel
+(host, port, bytes each way, duration) and one per refusal. A refusal
+is the signal that a repository's check needs a host the allowlist
+lacks, or that something in the sandbox tried to go somewhere it should
+not.
+
+See [egress.example.env](egress.example.env) and
+[Dockerfile.egress](Dockerfile.egress).
+
 ## Running locally
 
 ```
@@ -261,6 +292,15 @@ go build ./cmd/scheff-coder-sandbox
 SANDBOX_ALLOW_NO_TOKEN=1 SANDBOX_ENGINE_VERSION= SANDBOX_WORK=/tmp/sandbox-work ./scheff-coder-sandbox
 ```
 
+The egress proxy, with the default allowlist:
+
+```
+go build ./cmd/scheff-coder-egress
+./scheff-coder-egress
+```
+
+Then `HTTPS_PROXY=http://127.0.0.1:3128 git clone https://github.com/scheff-of-staff/scheff-coder` works and `HTTPS_PROXY=http://127.0.0.1:3128 curl https://example.com` is refused.
+
 ## Security
 
 The design's security section is the reference. In short: the service's
@@ -280,6 +320,7 @@ anything token-shaped before they are logged. Logs carry metadata only.
 ```
 cmd/scheff-coder/          the service
 cmd/scheff-coder-sandbox/  the sandbox
+cmd/scheff-coder-egress/   the egress proxy
 internal/vaultfs/          coding projects in the vault: states, transitions, Log, the coding/ subtree
 internal/config/           coder.json: allowlist, limits, deny paths, proposal validation
 internal/queue/            approved projects to the runner, max_runs at a time
@@ -291,22 +332,24 @@ internal/litellm/          virtual keys: generate, spend, delete
 internal/github/           the GitHub App: JWT, installation token, draft pull request, push auth header
 internal/bundle/           apply a bundle onto a fresh clone, check it (ancestry, deny paths, size), push coder/<slug>
 internal/runner/           one run end to end, and the summary it writes
+internal/egress/           the CONNECT proxy: allowlist, public-address check, tunnel, counters
 ```
 
 ## Checks and CI
 
 ```
 make check        # go vet + go test
-make build        # both binaries into bin/
-make image        # both images, for this machine
+make build        # the three binaries into bin/
+make image        # the three images, for this machine
 make pii-scan     # personal-data scan; needs your own .pii-patterns (see .pii-patterns.example)
 ```
 
 CI runs `go vet`, `go test`, `govulncheck`, gitleaks and the
 personal-data scan on every pull request; `main` requires them. A tag
-`vX.Y.Z` matching the Makefile's `VERSION` publishes both images,
-`ghcr.io/scheff-of-staff/scheff-coder` and
-`ghcr.io/scheff-of-staff/scheff-coder-sandbox`.
+`vX.Y.Z` matching the Makefile's `VERSION` publishes the three images,
+`ghcr.io/scheff-of-staff/scheff-coder`,
+`ghcr.io/scheff-of-staff/scheff-coder-sandbox` and
+`ghcr.io/scheff-of-staff/scheff-coder-egress`.
 
 ## License
 

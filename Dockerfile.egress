@@ -1,0 +1,22 @@
+# syntax=docker/dockerfile:1
+# The egress proxy: a static Go binary on Alpine. It tunnels CONNECT to
+# allowlisted hosts and needs nothing else from the image. Compose runs
+# it read-only, without capabilities, as uid 1000.
+FROM --platform=$BUILDPLATFORM golang:1.26.11-alpine AS build
+ARG TARGETOS TARGETARCH
+ARG VERSION=dev
+WORKDIR /src
+COPY go.mod go.sum* ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/scheff-coder-egress ./cmd/scheff-coder-egress
+
+FROM alpine:3.22
+LABEL org.opencontainers.image.source="https://github.com/scheff-of-staff/scheff-coder" \
+      org.opencontainers.image.description="Coding agent for Scheff of Staff: the egress proxy" \
+      org.opencontainers.image.licenses="Apache-2.0"
+RUN adduser -D -u 1000 egress
+COPY --from=build /out/scheff-coder-egress /scheff-coder-egress
+USER 1000:1000
+EXPOSE 3128
+ENTRYPOINT ["/scheff-coder-egress"]
