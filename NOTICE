@@ -3,6 +3,14 @@ Copyright 2026 Scheff of Staff maintainers
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
+The programs use the Go standard library only.
+
 The service image is built on Alpine Linux (MIT-licensed base; its
-packages, among them git, are under their own licenses). The program
-itself uses the Go standard library only.
+packages, among them git, are under their own licenses).
+
+The sandbox image is built on the official Node.js image for Debian
+(the image under the MIT license; the Debian packages, among them git,
+make and Python, under their own licenses) and carries the Go toolchain
+(BSD 3-Clause). The coding engine, Anthropic's @anthropic-ai/claude-code,
+is not part of the image: the sandbox installs it at first start, under
+Anthropic's own terms.

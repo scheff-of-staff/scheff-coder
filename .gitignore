@@ -5,6 +5,7 @@
 .env
 *.env
 !config.example.env
+!sandbox.example.env
 *.test
 *.out
 .DS_Store
