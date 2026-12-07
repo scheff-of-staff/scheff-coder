@@ -1,0 +1,220 @@
+package sandbox
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Workspace is the sandbox's scratch disk: one folder per run holding the
+// clone, the engine's home and, at the end, the bundle. A run starts from
+// an empty folder and the folder is wiped when the service is done with it.
+type Workspace struct {
+	Root string
+	Git  string // the git executable; default "git"
+}
+
+// Prepared describes a fresh clone.
+type Prepared struct {
+	RepoDir string `json:"-"`
+	HomeDir string `json:"-"`
+	BaseSHA string `json:"base_sha"`
+}
+
+// Bundle describes the commits a run produced, packed for the service.
+type Bundle struct {
+	Path        string   `json:"-"`
+	Commits     int      `json:"commits"`
+	Files       []string `json:"files"`
+	Size        int64    `json:"size_bytes"`
+	Head        string   `json:"head,omitempty"`
+	Uncommitted int      `json:"uncommitted_files,omitempty"` // files the sandbox committed at the end
+}
+
+// Check is one of the repository's check commands, run by the sandbox
+// after the engine finished.
+type Check struct {
+	Command    string `json:"command"`
+	ExitCode   int    `json:"exit_code"`
+	DurationMs int64  `json:"duration_ms"`
+	TimedOut   bool   `json:"timed_out,omitempty"`
+	Output     string `json:"output,omitempty"` // the last few thousand characters
+}
+
+const (
+	checkOutputTail = 4000
+	leftoverMessage = "coder: changes left uncommitted at the end of the run"
+)
+
+func (w Workspace) git() string {
+	if w.Git != "" {
+		return w.Git
+	}
+	return "git"
+}
+
+// Dir is the run's folder; RepoDir the clone, HomeDir the engine's home,
+// BundlePath the bundle.
+func (w Workspace) Dir(slug string) string        { return filepath.Join(w.Root, slug) }
+func (w Workspace) RepoDir(slug string) string    { return filepath.Join(w.Root, slug, "repo") }
+func (w Workspace) HomeDir(slug string) string    { return filepath.Join(w.Root, slug, "home") }
+func (w Workspace) BundlePath(slug string) string { return filepath.Join(w.Root, slug, slug+".bundle") }
+
+// Prepare empties the run's folder, clones base from cloneURL, moves to
+// the run's branch and removes the remote: from here on nothing in the
+// clone knows where it came from.
+func (w Workspace) Prepare(ctx context.Context, slug, cloneURL, base, branch string, env []string) (Prepared, error) {
+	if !slugRe.MatchString(slug) {
+		return Prepared{}, errors.New("prepare: not a slug")
+	}
+	if w.Root == "" {
+		return Prepared{}, errors.New("prepare: no workspace root")
+	}
+	dir, repo, home := w.Dir(slug), w.RepoDir(slug), w.HomeDir(slug)
+	if err := os.RemoveAll(dir); err != nil {
+		return Prepared{}, fmt.Errorf("prepare: %w", err)
+	}
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		return Prepared{}, fmt.Errorf("prepare: %w", err)
+	}
+	if _, err := w.run(ctx, dir, env, "clone", "--quiet", "--branch", base, "--single-branch", "--", cloneURL, "repo"); err != nil {
+		return Prepared{}, err
+	}
+	for _, args := range [][]string{
+		{"checkout", "-q", "-b", branch},
+		{"remote", "remove", "origin"},
+		{"config", "commit.gpgsign", "false"},
+	} {
+		if _, err := w.run(ctx, repo, env, args...); err != nil {
+			return Prepared{}, err
+		}
+	}
+	sha, err := w.run(ctx, repo, env, "rev-parse", "HEAD")
+	if err != nil {
+		return Prepared{}, err
+	}
+	return Prepared{RepoDir: repo, HomeDir: home, BaseSHA: sha}, nil
+}
+
+// Bundle commits whatever the engine left uncommitted (as its own, plainly
+// named commit), counts the commits past the base and, if there are any,
+// writes them to a git bundle holding the run's branch.
+func (w Workspace) Bundle(ctx context.Context, slug, baseSHA, branch string, env []string) (Bundle, error) {
+	repo := w.RepoDir(slug)
+	b := Bundle{Files: []string{}}
+	status, err := w.run(ctx, repo, env, "status", "--porcelain", "--untracked-files=all")
+	if err != nil {
+		return b, err
+	}
+	if status != "" {
+		b.Uncommitted = len(strings.Split(status, "\n"))
+		if _, err := w.run(ctx, repo, env, "add", "-A"); err != nil {
+			return b, err
+		}
+		if _, err := w.run(ctx, repo, env, "commit", "-q", "-m", leftoverMessage); err != nil {
+			return b, err
+		}
+	}
+	count, err := w.run(ctx, repo, env, "rev-list", "--count", baseSHA+"..HEAD")
+	if err != nil {
+		return b, err
+	}
+	if b.Commits, err = strconv.Atoi(count); err != nil {
+		return b, fmt.Errorf("bundle: commit count %q", count)
+	}
+	if b.Commits == 0 {
+		return b, nil
+	}
+	if b.Head, err = w.run(ctx, repo, env, "rev-parse", "HEAD"); err != nil {
+		return b, err
+	}
+	names, err := w.run(ctx, repo, env, "diff", "--name-only", baseSHA, "HEAD")
+	if err != nil {
+		return b, err
+	}
+	if names != "" {
+		b.Files = strings.Split(names, "\n")
+	}
+	path := w.BundlePath(slug)
+	if _, err := w.run(ctx, repo, env, "bundle", "create", "--quiet", path, baseSHA+".."+branch); err != nil {
+		return b, err
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		return b, fmt.Errorf("bundle: %w", err)
+	}
+	b.Path, b.Size = path, st.Size()
+	return b, nil
+}
+
+// RunChecks runs the repository's check commands in the clone, one after
+// another, each with its own time limit; it reports every one and whether
+// all passed.
+func (w Workspace) RunChecks(ctx context.Context, slug string, cmds []string, env []string, each time.Duration) ([]Check, bool) {
+	repo := w.RepoDir(slug)
+	passed := true
+	var out []Check
+	for _, c := range cmds {
+		c = strings.TrimSpace(c)
+		if c == "" {
+			continue
+		}
+		res := runCheck(ctx, repo, env, c, each)
+		if res.ExitCode != 0 {
+			passed = false
+		}
+		out = append(out, res)
+	}
+	return out, passed && len(out) > 0
+}
+
+func runCheck(ctx context.Context, dir string, env []string, command string, limit time.Duration) Check {
+	cctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, "sh", "-c", command)
+	cmd.Dir = dir
+	cmd.Env = env
+	groupKill(cmd)
+	t := &tail{limit: checkOutputTail}
+	cmd.Stdout, cmd.Stderr = t, t
+	started := time.Now()
+	err := cmd.Run()
+	res := Check{Command: command, DurationMs: time.Since(started).Milliseconds(), Output: t.String(), TimedOut: cctx.Err() == context.DeadlineExceeded}
+	switch {
+	case err == nil:
+		res.ExitCode = 0
+	case cmd.ProcessState != nil && cmd.ProcessState.ExitCode() > 0:
+		res.ExitCode = cmd.ProcessState.ExitCode()
+	default:
+		res.ExitCode = -1 // killed, or never started
+	}
+	return res
+}
+
+// Wipe removes the run's folder.
+func (w Workspace) Wipe(slug string) error {
+	if !slugRe.MatchString(slug) {
+		return errors.New("wipe: not a slug")
+	}
+	return os.RemoveAll(w.Dir(slug))
+}
+
+func (w Workspace) run(ctx context.Context, dir string, env []string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, w.git(), args...)
+	cmd.Dir = dir
+	cmd.Env = env
+	groupKill(cmd)
+	var out, errb bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("git %s: %v: %s", args[0], err, cut(errb.String(), 300))
+	}
+	return strings.TrimSpace(out.String()), nil
+}
