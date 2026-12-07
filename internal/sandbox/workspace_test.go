@@ -97,6 +97,29 @@ func TestWorkspace_PrepareClonesWithoutARemote(t *testing.T) {
 	}
 }
 
+func TestWorkspace_TheRunHasATempFolderItCanRunProgramsFrom(t *testing.T) {
+	host, _ := sourceRepo(t)
+	e := engine()
+	e.GitHost = host
+	w := Workspace{Root: filepath.Join(t.TempDir(), "work")}
+	home := w.HomeDir("reader-undo")
+	env := GitEnv(e, home)
+	if _, err := w.Prepare(context.Background(), "reader-undo", e.CloneURL("scheff-of-staff/scheff-reader"), "main", "coder/reader-undo", env); err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(TmpDir(home))
+	if err != nil || !st.IsDir() || st.Mode().Perm() != 0o700 {
+		t.Fatalf("temp folder: %v %v", st, err)
+	}
+	// What go test does: write a program into the temp folder and run it.
+	checks, passed := w.RunChecks(context.Background(), "reader-undo",
+		[]string{`printf '#!/bin/sh\necho ran\n' > "$TMPDIR/t.sh" && chmod 700 "$TMPDIR/t.sh" && "$TMPDIR/t.sh" && test "$GOTMPDIR" = "$TMPDIR"`},
+		env, time.Minute)
+	if !passed {
+		t.Fatalf("a check could not run a program from its temp folder: %+v", checks)
+	}
+}
+
 func TestWorkspace_PrepareRefuses(t *testing.T) {
 	host, _ := sourceRepo(t)
 	e := engine()

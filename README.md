@@ -53,8 +53,9 @@ sandbox hands back a git bundle, the service applies it onto a fresh
 clone of the base branch and checks it (every commit descends from the
 base, no deny path, not too many files), pushes `coder/<slug>` with a
 GitHub App installation token and opens a draft pull request. The spend
-comes from the gateway (`/key/info`), the engine's own estimate when the
-gateway has not recorded it yet. Each run writes
+comes from the gateway (`/key/info`), read until the figure has held
+still for 15 seconds (the gateway writes spend in batches; at most a
+minute), or the engine's own estimate when the gateway has none. Each run writes
 `04_Projects/<slug>/coding/summary.md`: outcome, pull request, commits
 and files, the engine's event counts and denied tool calls, the checks
 with the output of the failed ones, and the engine's closing message,
@@ -183,9 +184,12 @@ folder, clones the base branch (through the egress proxy), moves to
 `coder/<slug>` and drops the remote, so nothing in the clone knows where
 it came from. It runs the engine headless in its bare mode (no hooks, no
 settings, no plugins, credentials from the environment only) with a
-tool allowlist: `Edit`, `Read`, the repository's check commands, and
-`git add|commit|status|diff|log|show|rm|mv`; nothing else (no Write, no
-web, no sub-agents, no other shell). When the engine stops, whatever it
+tool allowlist: `Edit`, `Read`, the repository's check commands,
+`mkdir`, and `git add|commit|status|diff|log|show|rm|mv`; nothing else
+(no Write, no web, no sub-agents, no other shell). Everything in a run
+uses a temp folder inside the run's own folder (`TMPDIR`, `GOTMPDIR`):
+the sandbox's `/tmp` is a tmpfs Docker mounts noexec, where `go test`
+could not run the test binaries it builds. When the engine stops, whatever it
 left uncommitted becomes one plainly named commit, the commits are
 packed into a git bundle, and the repository's check commands run once
 more: the sandbox's word on whether the branch passes. The service

@@ -200,6 +200,7 @@ func buildRunner(v *vaultfs.Vault, cfg *config.Config, logger *slog.Logger) (*ru
 		Work:      env("CODER_WORK", "/tmp/scheff-coder"),
 		GitEnv:    gitEnv,
 		CloneHost: env("CODER_GIT_HOST", "https://github.com"),
+		SpendWait: time.Minute,
 		Logger:    logger,
 	}, ""
 }
