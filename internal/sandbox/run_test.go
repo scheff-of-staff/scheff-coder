@@ -66,7 +66,7 @@ func testManager(t *testing.T, bin, host string) *Manager {
 	e := engine()
 	e.Binary, e.GitHost, e.Proxy = bin, host, ""
 	return &Manager{Engine: e, Work: Workspace{Root: filepath.Join(t.TempDir(), "work")}, MaxRuns: 1, CheckTimeout: 5 * time.Second,
-		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), minute: 50 * time.Millisecond}
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), TimeUnit: 50 * time.Millisecond}
 }
 
 func localSpec() RunSpec {
@@ -230,6 +230,27 @@ func TestManager_StopEndsTheRunAndRefusesWhileActive(t *testing.T) {
 	}
 	m.Stop("other") //nolint:errcheck
 	waitFor(t, m, "other", finished)
+}
+
+func TestManager_StopWhileCloningIsStopped(t *testing.T) {
+	host, _ := sourceRepo(t)
+	m := testManager(t, fakeEngine(t, happyBody), host)
+	// A git that takes its time over the clone.
+	slow := filepath.Join(t.TempDir(), "git")
+	if err := os.WriteFile(slow, []byte("#!/bin/sh\nif [ \"$1\" = clone ]; then sleep 30; fi\nexec git \"$@\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	m.Work.Git = slow
+	if _, err := m.Start(localSpec()); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Stop("reader-undo"); err != nil {
+		t.Fatal(err)
+	}
+	fin := waitFor(t, m, "reader-undo", finished)
+	if fin.StopReason != ReasonStopped || fin.Error != "" || fin.Engine != nil || fin.Bundle != nil {
+		t.Fatalf("finished = %+v", fin)
+	}
 }
 
 func TestManager_BudgetAndTurnCapAreToldApart(t *testing.T) {

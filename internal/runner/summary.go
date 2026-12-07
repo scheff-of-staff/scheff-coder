@@ -1,0 +1,213 @@
+package runner
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/scheff-of-staff/scheff-coder/internal/bundle"
+	"github.com/scheff-of-staff/scheff-coder/internal/sandbox"
+)
+
+// record is everything a finished run knows, for summary.md and the pull
+// request body.
+type record struct {
+	slug, runID, title, repo, base, branch string
+	state, blockedReason, note             string
+	reason                                 string // the sandbox's stop reason
+	status                                 sandbox.Status
+	applied                                *bundle.Applied
+	spend                                  float64
+	spendSource                            string
+	prURL                                  string
+	prNumber                               int
+	pushed                                 bool
+	finished                               time.Time
+}
+
+func (rec *record) engine() *sandbox.Summary { return rec.status.Engine }
+
+func (rec *record) commits() int {
+	if rec.applied != nil {
+		return rec.applied.Commits
+	}
+	if rec.status.Bundle != nil {
+		return rec.status.Bundle.Commits
+	}
+	return 0
+}
+
+func (rec *record) files() []string {
+	if rec.applied != nil {
+		return rec.applied.Files
+	}
+	if rec.status.Bundle != nil {
+		return rec.status.Bundle.Files
+	}
+	return nil
+}
+
+func (rec *record) outcome() string {
+	switch {
+	case rec.state == "review" && rec.prURL != "":
+		return fmt.Sprintf("review · draft pull request #%d", rec.prNumber)
+	case rec.state == "blocked":
+		s := "blocked · " + rec.blockedReason
+		if rec.note != "" {
+			s += ": " + rec.note
+		}
+		return s
+	}
+	return rec.state
+}
+
+// engineLine is one line of metadata about the engine's run.
+func (rec *record) engineLine() string {
+	e := rec.engine()
+	if e == nil {
+		return "the engine did not run"
+	}
+	parts := []string{}
+	if e.Result != nil {
+		parts = append(parts, fmt.Sprintf("%d turns", e.Result.Turns), "engine estimate $"+usd4(e.Result.CostUSD))
+	}
+	parts = append(parts, fmt.Sprintf("gateway spend $%s (%s)", usd4(rec.spend), rec.spendSource), "stop: "+rec.reason)
+	if e.Init != nil && e.Init.Version != "" {
+		parts = append(parts, "engine "+e.Init.Version)
+	}
+	parts = append(parts, "rules "+rec.status.PromptVersion)
+	if e.DeniedEvents > 0 || len(e.Denied) > 0 {
+		parts = append(parts, fmt.Sprintf("%d denied tool calls", max(e.DeniedEvents, len(e.Denied))))
+	}
+	if e.BudgetHit != nil {
+		parts = append(parts, "budget refusal seen in "+e.BudgetHit.Where)
+	}
+	return strings.Join(parts, " · ")
+}
+
+func (rec *record) checksLines() []string {
+	var out []string
+	for _, c := range rec.status.Checks {
+		mark := "✓"
+		if c.ExitCode != 0 {
+			mark = "✗"
+		}
+		line := fmt.Sprintf("%s `%s` (%.1f s)", mark, c.Command, float64(c.DurationMs)/1000)
+		if c.TimedOut {
+			line += " timed out"
+		} else if c.ExitCode != 0 {
+			line += fmt.Sprintf(" exit %d", c.ExitCode)
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+func (rec *record) checksSummary() string {
+	if len(rec.status.Checks) == 0 {
+		return "no checks ran"
+	}
+	failed := 0
+	for _, c := range rec.status.Checks {
+		if c.ExitCode != 0 {
+			failed++
+		}
+	}
+	if failed == 0 {
+		return fmt.Sprintf("%d checks passed", len(rec.status.Checks))
+	}
+	return fmt.Sprintf("%d of %d checks failed", failed, len(rec.status.Checks))
+}
+
+// summaryMarkdown is 04_Projects/<slug>/coding/summary.md: the run's
+// record for the operator, with the engine's own summary (model output,
+// marked as such) and the output of failed checks.
+func (rec *record) summaryMarkdown() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "---\ntype: coding-summary\nslug: %s\nrun_id: %s\nrepo: %s\nbranch: %s\nfinished: %s\n---\n\n", rec.slug, rec.runID, rec.repo, rec.branch, rec.finished.UTC().Format(time.RFC3339))
+	fmt.Fprintf(&b, "# %s\n\n", strings.TrimSpace(rec.title))
+	fmt.Fprintf(&b, "- **Outcome:** %s\n", rec.outcome())
+	if rec.prURL != "" {
+		fmt.Fprintf(&b, "- **Pull request:** %s\n", rec.prURL)
+	}
+	fmt.Fprintf(&b, "- **Repository:** %s · base `%s` · branch `%s`", rec.repo, rec.base, rec.branch)
+	if rec.pushed {
+		b.WriteString(" (pushed)")
+	} else {
+		b.WriteString(" (not pushed)")
+	}
+	b.WriteString("\n")
+	fmt.Fprintf(&b, "- **Engine:** %s\n", rec.engineLine())
+	files := rec.files()
+	fmt.Fprintf(&b, "- **Diff:** %d commits, %d files", rec.commits(), len(files))
+	if len(files) > 0 {
+		shown := files
+		if len(shown) > 30 {
+			shown = append(shown[:30:30], fmt.Sprintf("and %d more", len(files)-30))
+		}
+		b.WriteString(": " + strings.Join(shown, ", "))
+	}
+	b.WriteString("\n")
+	fmt.Fprintf(&b, "- **Checks:** %s\n", rec.checksSummary())
+	for _, line := range rec.checksLines() {
+		b.WriteString("  - " + line + "\n")
+	}
+	if e := rec.engine(); e != nil && len(e.Denied) > 0 {
+		b.WriteString("- **Denied tool calls:**")
+		for i, d := range e.Denied {
+			if i > 0 {
+				b.WriteString(",")
+			}
+			b.WriteString(" " + d.Tool)
+			if d.Input != "" {
+				b.WriteString(" `" + d.Input + "`")
+			}
+		}
+		b.WriteString("\n")
+	}
+	if text := strings.TrimSpace(rec.status.FinalText); text != "" {
+		b.WriteString("\n## The engine's summary\n\n> Model output, as the engine wrote it; the reviewer's judgement applies.\n\n")
+		b.WriteString(text + "\n")
+	}
+	failed := false
+	for _, c := range rec.status.Checks {
+		if c.ExitCode == 0 {
+			continue
+		}
+		if !failed {
+			b.WriteString("\n## Output of failed checks\n")
+			failed = true
+		}
+		how := fmt.Sprintf("exit %d", c.ExitCode)
+		if c.TimedOut {
+			how = "timed out"
+		}
+		if out := strings.TrimSpace(c.Output); out != "" {
+			fmt.Fprintf(&b, "\n`%s` (%s):\n\n```\n%s\n```\n", c.Command, how, out)
+		} else {
+			fmt.Fprintf(&b, "\n`%s` (%s): no output.\n", c.Command, how)
+		}
+	}
+	return b.String()
+}
+
+// prBody is the draft pull request's description: the engine's summary
+// and a fixed footer with the run's metadata and the project slug.
+func (rec *record) prBody() string {
+	var b strings.Builder
+	if text := strings.TrimSpace(rec.status.FinalText); text != "" {
+		b.WriteString(text + "\n\n")
+	} else {
+		b.WriteString("(The engine left no summary.)\n\n")
+	}
+	b.WriteString("---\n")
+	fmt.Fprintf(&b, "**Run:** `%s` · %d commits, %d files · %s · %s\n\n", rec.slug, rec.commits(), len(rec.files()), rec.engineLine(), rec.checksSummary())
+	for _, line := range rec.checksLines() {
+		b.WriteString("- " + line + "\n")
+	}
+	b.WriteString("\nOpened as a draft by scheff-coder, the coding agent of Scheff of Staff, from branch `" + rec.branch + "`. The summary above is the engine's own words; a person reviews before anything merges.\n")
+	return b.String()
+}
+
+func usd4(v float64) string { return strconv.FormatFloat(v, 'f', 4, 64) }
