@@ -1,0 +1,255 @@
+// Package config reads the service's settings file (coder.json): the
+// repository allowlist with each repository's check commands, the model
+// alias, the limits and their ceilings, and the deny paths a pushed diff
+// may not touch. The deploy renders it from settings and mounts it
+// read-only, like the research housekeeper's scope: the service cannot
+// widen its own allowlist.
+package config
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"regexp"
+	"strings"
+)
+
+// Repo is one allowed repository.
+type Repo struct {
+	Name string `json:"name"` // owner/name on GitHub
+	// Base is the default base branch; "main" when omitted.
+	Base string `json:"base"`
+	// Check lists the commands the engine may run and the sandbox runs
+	// once more before handing over (for example "make check").
+	Check []string `json:"check"`
+}
+
+// Config is the parsed settings file with defaults applied.
+type Config struct {
+	Repos               []Repo   `json:"repos"`
+	Model               string   `json:"model"`
+	DefaultBudgetUSD    float64  `json:"default_budget_usd"`
+	BudgetCeilingUSD    float64  `json:"budget_ceiling_usd"`
+	DefaultTimeLimitMin int      `json:"default_time_limit_min"`
+	MaxTimeLimitMin     int      `json:"max_time_limit_min"`
+	MaxRuns             int      `json:"max_runs"`
+	MaxTurns            int      `json:"max_turns"`
+	MaxFilesChanged     int      `json:"max_files_changed"`
+	DenyPaths           []string `json:"deny_paths"`
+}
+
+// DefaultDenyPaths are the paths a pushed diff may never touch: a pull
+// request's CI runs with the repository's secrets, and credential-like
+// files have no business in a change the agent made.
+var DefaultDenyPaths = []string{".github/**", "*.pem", "*.key", ".env*"}
+
+// Limits on the limits, so a settings typo cannot open the door.
+const (
+	maxRunsCeiling = 4
+	minPrompt      = 20
+	maxPrompt      = 4000
+)
+
+// RepoRe is the shape of a GitHub owner/name.
+var RepoRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$`)
+
+// Load reads and validates the settings file.
+func Load(path string) (*Config, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return Parse(b)
+}
+
+// Parse decodes the settings, applies the defaults and validates them.
+// Unknown keys are an error: a misspelled limit must not silently fall
+// back to its default.
+func Parse(b []byte) (*Config, error) {
+	var c Config
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&c); err != nil {
+		return nil, fmt.Errorf("coder.json: %w", err)
+	}
+	c.defaults()
+	if err := c.Validate(); err != nil {
+		return nil, fmt.Errorf("coder.json: %w", err)
+	}
+	return &c, nil
+}
+
+func (c *Config) defaults() {
+	if c.Model == "" {
+		c.Model = "coding-best"
+	}
+	if c.DefaultBudgetUSD == 0 {
+		c.DefaultBudgetUSD = 5
+	}
+	if c.BudgetCeilingUSD == 0 {
+		c.BudgetCeilingUSD = 10
+	}
+	if c.DefaultTimeLimitMin == 0 {
+		c.DefaultTimeLimitMin = 60
+	}
+	if c.MaxTimeLimitMin == 0 {
+		c.MaxTimeLimitMin = 120
+	}
+	if c.MaxRuns == 0 {
+		c.MaxRuns = 1
+	}
+	if c.MaxTurns == 0 {
+		c.MaxTurns = 200
+	}
+	if c.MaxFilesChanged == 0 {
+		c.MaxFilesChanged = 200
+	}
+	if c.DenyPaths == nil {
+		c.DenyPaths = append([]string(nil), DefaultDenyPaths...)
+	}
+	for i := range c.Repos {
+		if c.Repos[i].Base == "" {
+			c.Repos[i].Base = "main"
+		}
+	}
+}
+
+// Validate checks the settings after defaults.
+func (c *Config) Validate() error {
+	if len(c.Repos) == 0 {
+		return errors.New("repos must list at least one repository")
+	}
+	seen := map[string]bool{}
+	for _, r := range c.Repos {
+		if !RepoRe.MatchString(r.Name) || strings.Contains(r.Name, "..") {
+			return fmt.Errorf("repo %q is not owner/name", r.Name)
+		}
+		if seen[r.Name] {
+			return fmt.Errorf("repo %q listed twice", r.Name)
+		}
+		seen[r.Name] = true
+		if !ValidBranch(r.Base) {
+			return fmt.Errorf("repo %q: base %q is not a branch name", r.Name, r.Base)
+		}
+		if len(r.Check) == 0 {
+			return fmt.Errorf("repo %q has no check command", r.Name)
+		}
+		for _, cmd := range r.Check {
+			if strings.TrimSpace(cmd) == "" {
+				return fmt.Errorf("repo %q has a blank check command", r.Name)
+			}
+		}
+	}
+	if c.DefaultBudgetUSD <= 0 || c.BudgetCeilingUSD < c.DefaultBudgetUSD {
+		return errors.New("budget_ceiling_usd must be at least default_budget_usd, both positive")
+	}
+	if c.DefaultTimeLimitMin <= 0 || c.MaxTimeLimitMin < c.DefaultTimeLimitMin {
+		return errors.New("max_time_limit_min must be at least default_time_limit_min, both positive")
+	}
+	if c.MaxRuns < 1 || c.MaxRuns > maxRunsCeiling {
+		return fmt.Errorf("max_runs must be between 1 and %d", maxRunsCeiling)
+	}
+	if c.MaxTurns < 1 || c.MaxFilesChanged < 1 {
+		return errors.New("max_turns and max_files_changed must be positive")
+	}
+	if len(c.DenyPaths) == 0 {
+		return errors.New("deny_paths must not be empty")
+	}
+	return nil
+}
+
+// Repo looks a repository up in the allowlist.
+func (c *Config) Repo(name string) (Repo, bool) {
+	for _, r := range c.Repos {
+		if r.Name == name {
+			return r, true
+		}
+	}
+	return Repo{}, false
+}
+
+// Proposal is a coding task as proposed (form or vault file), before
+// defaults.
+type Proposal struct {
+	Repo         string
+	Base         string
+	Prompt       string
+	BudgetUSD    float64
+	TimeLimitMin int
+}
+
+// Normalize applies the defaults to a proposal and validates it against
+// the allowlist and the ceilings. The error text is fit for a 400.
+func (c *Config) Normalize(p Proposal) (Proposal, error) {
+	r, ok := c.Repo(p.Repo)
+	if !ok {
+		return p, fmt.Errorf("repository %q is not in the allowlist", p.Repo)
+	}
+	if p.Base == "" {
+		p.Base = r.Base
+	}
+	if !ValidBranch(p.Base) {
+		return p, fmt.Errorf("base %q is not a branch name", p.Base)
+	}
+	if strings.HasPrefix(p.Base, "coder/") {
+		return p, errors.New("base may not be one of the agent's own branches")
+	}
+	p.Prompt = strings.TrimSpace(p.Prompt)
+	if n := len(p.Prompt); n < minPrompt || n > maxPrompt {
+		return p, fmt.Errorf("prompt must be %d to %d characters, got %d", minPrompt, maxPrompt, n)
+	}
+	if strings.ContainsRune(p.Prompt, 0) {
+		return p, errors.New("prompt contains a NUL byte")
+	}
+	for _, line := range strings.Split(p.Prompt, "\n") {
+		if strings.TrimSpace(line) == "## Log" {
+			return p, errors.New("prompt may not contain a line reading \"## Log\" (it ends the request section)")
+		}
+	}
+	if p.BudgetUSD == 0 {
+		p.BudgetUSD = c.DefaultBudgetUSD
+	}
+	if p.BudgetUSD < 0 || p.BudgetUSD > c.BudgetCeilingUSD {
+		return p, fmt.Errorf("budget_usd must be between 0 and %g", c.BudgetCeilingUSD)
+	}
+	if p.TimeLimitMin == 0 {
+		p.TimeLimitMin = c.DefaultTimeLimitMin
+	}
+	if p.TimeLimitMin < 0 || p.TimeLimitMin > c.MaxTimeLimitMin {
+		return p, fmt.Errorf("time_limit_min must be between 1 and %d", c.MaxTimeLimitMin)
+	}
+	return p, nil
+}
+
+var branchRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$`)
+
+// ValidBranch reports whether s is a plain git branch name: the
+// characters git allows minus the odd ones, no "..", no trailing "/" or
+// ".lock", no empty path segment.
+func ValidBranch(s string) bool {
+	if !branchRe.MatchString(s) || strings.Contains(s, "..") || strings.Contains(s, "//") ||
+		strings.HasSuffix(s, "/") || strings.HasSuffix(s, ".lock") || strings.HasPrefix(s, "/") {
+		return false
+	}
+	return true
+}
+
+// BranchFor is the agent's branch for a project: coder/<slug>. The
+// service pushes this ref and no other.
+func BranchFor(slug string) string { return "coder/" + slug }
+
+var nonSlug = regexp.MustCompile(`[^a-z0-9]+`)
+
+// Slugify turns a title into a slug of the dashboard's shape (lower
+// case, digits, hyphens, at most 40 characters) or "" when nothing is
+// left.
+func Slugify(title string) string {
+	s := nonSlug.ReplaceAllString(strings.ToLower(title), "-")
+	s = strings.Trim(s, "-")
+	if len(s) > 40 {
+		s = strings.TrimRight(s[:40], "-")
+	}
+	return s
+}

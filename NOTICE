@@ -2,3 +2,7 @@ scheff-coder
 Copyright 2026 Scheff of Staff maintainers
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+The service image is built on Alpine Linux (MIT-licensed base; its
+packages, among them git, are under their own licenses). The program
+itself uses the Go standard library only.
