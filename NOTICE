@@ -5,8 +5,9 @@ This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
 The programs use the Go standard library only.
 
-The service image is built on Alpine Linux (MIT-licensed base; its
-packages, among them git, are under their own licenses).
+The service image and the egress proxy image are built on Alpine Linux
+(MIT-licensed base; its packages, among them git, are under their own
+licenses).
 
 The sandbox image is built on the official Node.js image for Debian
 (the image under the MIT license; the Debian packages, among them git,

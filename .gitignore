@@ -6,6 +6,7 @@
 *.env
 !config.example.env
 !sandbox.example.env
+!egress.example.env
 *.test
 *.out
 .DS_Store
