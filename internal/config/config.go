@@ -24,6 +24,10 @@ type Repo struct {
 	// Check lists the commands the engine may run and the sandbox runs
 	// once more before handing over (for example "make check").
 	Check []string `json:"check"`
+	// Allow lists more commands the engine may run while it works, each
+	// by prefix (for example "go test", for one package's tests). They
+	// are never the gate: only Check decides whether the branch passes.
+	Allow []string `json:"allow"`
 }
 
 // Config is the parsed settings file with defaults applied.
@@ -141,6 +145,11 @@ func (c *Config) Validate() error {
 				return fmt.Errorf("repo %q has a blank check command", r.Name)
 			}
 		}
+		for _, cmd := range r.Allow {
+			if err := ValidAllow(cmd); err != nil {
+				return fmt.Errorf("repo %q: allow: %w", r.Name, err)
+			}
+		}
 	}
 	if c.DefaultBudgetUSD <= 0 || c.BudgetCeilingUSD < c.DefaultBudgetUSD {
 		return errors.New("budget_ceiling_usd must be at least default_budget_usd, both positive")
@@ -156,6 +165,31 @@ func (c *Config) Validate() error {
 	}
 	if len(c.DenyPaths) == 0 {
 		return errors.New("deny_paths must not be empty")
+	}
+	return nil
+}
+
+// maxCommand bounds one allow entry.
+const maxCommand = 200
+
+// ValidAllow checks one entry of a repository's allow list. An entry is a
+// command prefix the engine may run, so it must be one line without a
+// wildcard (a "*" would open the shell), and not git: the sandbox allows
+// git verb by verb, none that reaches a remote or rewrites history. The
+// messages never repeat the entry.
+func ValidAllow(cmd string) error {
+	c := strings.TrimSpace(cmd)
+	switch {
+	case c == "":
+		return errors.New("a command is blank")
+	case len(c) > maxCommand:
+		return fmt.Errorf("a command is longer than %d bytes", maxCommand)
+	case strings.ContainsAny(c, "\r\n\x00"):
+		return errors.New("a command spans lines")
+	case strings.Contains(c, "*"):
+		return errors.New("a command has a wildcard")
+	case strings.Fields(c)[0] == "git":
+		return errors.New("git is the sandbox's to allow, verb by verb")
 	}
 	return nil
 }
