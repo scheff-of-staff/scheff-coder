@@ -146,7 +146,7 @@ service cannot widen its own allowlist:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `repos[]` | required | allowed repositories: `name` (owner/repo), `base` (default `main`), `check` (the commands the engine may run and the sandbox runs last) |
+| `repos[]` | required | allowed repositories: `name` (owner/repo), `base` (default `main`), `check` (the commands the engine may run and the sandbox runs last: the gate), `allow` (optional: more commands the engine may run while it works, each by prefix, such as `go test` for one package's tests; one line each, no `*`, never `git`; never the gate) |
 | `model` | `coding-best` | the LiteLLM alias the engine uses |
 | `default_budget_usd`, `budget_ceiling_usd` | 5, 10 | a run's budget when the task names none, and the most a task may ask for |
 | `default_time_limit_min`, `max_time_limit_min` | 60, 120 | the same for the time limit |
@@ -184,9 +184,12 @@ folder, clones the base branch (through the egress proxy), moves to
 `coder/<slug>` and drops the remote, so nothing in the clone knows where
 it came from. It runs the engine headless in its bare mode (no hooks, no
 settings, no plugins, credentials from the environment only) with a
-tool allowlist: `Edit`, `Read`, the repository's check commands,
-`mkdir`, and `git add|commit|status|diff|log|show|rm|mv`; nothing else
-(no Write, no web, no sub-agents, no other shell). Everything in a run
+tool allowlist: `Edit`, `Read`, the repository's check commands and its
+`allow` list, `mkdir`, and `git add|commit|status|diff|log|show|rm|mv`;
+nothing else (no Write, no web, no sub-agents, no other shell). The
+house rules name every command it may run and say how a new file is made
+(an Edit with an empty old string): a run that has to discover the
+allowlist by trial spends its turns on refusals. Everything in a run
 uses a temp folder inside the run's own folder (`TMPDIR`, `GOTMPDIR`):
 the sandbox's `/tmp` is a tmpfs Docker mounts noexec, where `go test`
 could not run the test binaries it builds. When the engine stops, whatever it
@@ -203,7 +206,7 @@ it, the commits made so far are bundled.
 
 | Route | Does |
 |---|---|
-| `POST /run` `{"slug","repo","base","branch","title","prompt","check":[…],"key","model","max_turns","time_limit_min","budget_usd"}` | starts a run: `202` with its status, `400` on a bad spec, `409` `exists` or `full` |
+| `POST /run` `{"slug","repo","base","branch","title","prompt","check":[…],"allow"?:[…],"key","model","max_turns","time_limit_min","budget_usd"}` | starts a run: `202` with its status, `400` on a bad spec, `409` `exists` or `full` |
 | `GET /run/{slug}` | state (`cloning`, `working`, `checking`, `finished`), stop reason, the engine's summary (event and tool counts, result, denials, the gateway's refusal if any), the bundle (commits, files, size), the checks; the engine's final message once finished; never the prompt or the key |
 | `POST /run/{slug}/stop` | ends the engine; `409` once finished |
 | `GET /run/{slug}/bundle` | the git bundle holding `coder/<slug>`; `409` while active, `404` when there were no commits |

@@ -1,6 +1,6 @@
 {
   "repos": [
-    {"name": "scheff-of-staff/scheff-reader", "base": "main", "check": ["make check"]},
+    {"name": "scheff-of-staff/scheff-reader", "base": "main", "check": ["make check"], "allow": ["go test", "go build", "go vet"]},
     {"name": "scheff-of-staff/scheff-of-staff", "base": "main", "check": ["make test", "make pii-scan"]}
   ],
   "model": "coding-best",

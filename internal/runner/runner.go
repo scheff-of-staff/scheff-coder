@@ -59,7 +59,7 @@ type Runner struct {
 // run is one project's state as the runner carries it.
 type run struct {
 	slug, runID, title, prompt, repo, base, branch, model string
-	check                                                 []string
+	check, allow                                          []string
 	budget                                                float64
 	timeLimit                                             int
 	started                                               time.Time
@@ -85,7 +85,7 @@ func (r *Runner) Run(ctx context.Context, slug string) error {
 	if !ok {
 		return r.fail(x, log, "repository is not in the allowlist: "+p.Repo)
 	}
-	x.check = repo.Check
+	x.check, x.allow = repo.Check, repo.Allow
 	x.base = p.Base
 	if x.base == "" {
 		x.base = repo.Base
@@ -113,7 +113,7 @@ func (r *Runner) Run(ctx context.Context, slug string) error {
 	defer r.deleteKey(key.Key, log)
 
 	// 2. The sandbox run.
-	spec := sandbox.RunSpec{Slug: slug, Repo: x.repo, Base: x.base, Branch: x.branch, Title: x.title, Prompt: x.prompt, Check: x.check,
+	spec := sandbox.RunSpec{Slug: slug, Repo: x.repo, Base: x.base, Branch: x.branch, Title: x.title, Prompt: x.prompt, Check: x.check, Allow: x.allow,
 		Key: key.Key, Model: x.model, MaxTurns: r.Config.MaxTurns, TimeLimitMin: x.timeLimit, BudgetUSD: x.budget}
 	_, err = r.Sandbox.Start(ctx, spec)
 	if errors.Is(err, sandboxclient.ErrExists) {
