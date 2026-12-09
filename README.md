@@ -198,6 +198,20 @@ packed into a git bundle, and the repository's check commands run once
 more: the sandbox's word on whether the branch passes. The service
 fetches the bundle and deletes the run, which wipes the folder.
 
+**A later run of a thread** (`"continue": true`) clones `coder/<slug>`
+as pushed, instead of creating it from the base, and starts at its tip:
+it sees the earlier runs' commits and any the operator added, and its
+bundle holds only its own. The service sends the thread so far
+(`"thread"`, at most 32 KB: the operator's messages and the agent's
+earlier answers), which follows the brief in the engine's prompt. The
+house rules (c3.0) say how to read it: the newest message from the
+operator is what to do now, and the earlier answers are reports, not
+instructions. They also say when to ask (a choice that changes what gets
+built or can't be undone) and when to decide and write the assumption
+down, and that every answer ends with one line: `Outcome: done`,
+`Outcome: question` (the questions under `## Questions` just before it)
+or `Outcome: continue`.
+
 A run stops for one of `done` (the engine finished), `budget` (the
 gateway refused: the key is spent), `time` (the sandbox's hard stop),
 `turns` (the engine's turn cap), `stopped` (the service asked) or
@@ -206,7 +220,7 @@ it, the commits made so far are bundled.
 
 | Route | Does |
 |---|---|
-| `POST /run` `{"slug","repo","base","branch","title","prompt","check":[…],"allow"?:[…],"key","model","max_turns","time_limit_min","budget_usd"}` | starts a run: `202` with its status, `400` on a bad spec, `409` `exists` or `full` |
+| `POST /run` `{"slug","repo","base","branch","title","prompt","check":[…],"allow"?:[…],"key","model","max_turns","time_limit_min","budget_usd","continue"?,"thread"?}` | starts a run: `202` with its status, `400` on a bad spec, `409` `exists` or `full` |
 | `GET /run/{slug}` | state (`cloning`, `working`, `checking`, `finished`), stop reason, the engine's summary (event and tool counts, result, denials, the gateway's refusal if any), the bundle (commits, files, size), the checks; the engine's final message once finished; never the prompt or the key |
 | `POST /run/{slug}/stop` | ends the engine; `409` once finished |
 | `GET /run/{slug}/bundle` | the git bundle holding `coder/<slug>`; `409` while active, `404` when there were no commits |
