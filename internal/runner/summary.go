@@ -8,6 +8,7 @@ import (
 
 	"github.com/scheff-of-staff/scheff-coder/internal/bundle"
 	"github.com/scheff-of-staff/scheff-coder/internal/sandbox"
+	"github.com/scheff-of-staff/scheff-coder/internal/thread"
 )
 
 // record is everything a finished run knows, for summary.md and the pull
@@ -24,6 +25,28 @@ type record struct {
 	prNumber                               int
 	pushed                                 bool
 	finished                               time.Time
+
+	// The loop (C3): what the engine said it ended with (done, question,
+	// continue; "" when it did not finish), its answer without that line,
+	// the run's number in the thread, the automatic runs before it, and
+	// what the thread has left after it.
+	ending    string
+	answer    string
+	runNo     int
+	autoRuns  int
+	remaining float64
+}
+
+// entryOutcome is the run's outcome as the thread and the front matter
+// carry it: what the engine said, or why it stopped.
+func (rec *record) entryOutcome() string {
+	if rec.reason == sandbox.ReasonDone && rec.ending != "" {
+		return rec.ending
+	}
+	if rec.reason == sandbox.ReasonDone {
+		return thread.OutcomeDone
+	}
+	return "stopped: " + blockedFor(rec.reason)
 }
 
 func (rec *record) engine() *sandbox.Summary { return rec.status.Engine }
@@ -52,6 +75,10 @@ func (rec *record) outcome() string {
 	switch {
 	case rec.state == "review" && rec.prURL != "":
 		return fmt.Sprintf("review · draft pull request #%d", rec.prNumber)
+	case rec.state == "awaiting-input":
+		return "awaiting-input · a question for the operator"
+	case rec.state == "approved":
+		return "continue · the next run starts automatically"
 	case rec.state == "blocked":
 		s := "blocked · " + rec.blockedReason
 		if rec.note != "" {
@@ -166,9 +193,9 @@ func (rec *record) summaryMarkdown() string {
 		}
 		b.WriteString("\n")
 	}
-	if text := strings.TrimSpace(rec.status.FinalText); text != "" {
+	if rec.answer != "" {
 		b.WriteString("\n## The engine's summary\n\n> Model output, as the engine wrote it; the reviewer's judgement applies.\n\n")
-		b.WriteString(text + "\n")
+		b.WriteString(rec.answer + "\n")
 	}
 	failed := false
 	for _, c := range rec.status.Checks {
@@ -196,8 +223,8 @@ func (rec *record) summaryMarkdown() string {
 // and a fixed footer with the run's metadata and the project slug.
 func (rec *record) prBody() string {
 	var b strings.Builder
-	if text := strings.TrimSpace(rec.status.FinalText); text != "" {
-		b.WriteString(text + "\n\n")
+	if rec.answer != "" {
+		b.WriteString(rec.answer + "\n\n")
 	} else {
 		b.WriteString("(The engine left no summary.)\n\n")
 	}
@@ -207,6 +234,21 @@ func (rec *record) prBody() string {
 		b.WriteString("- " + line + "\n")
 	}
 	b.WriteString("\nOpened as a draft by scheff-coder, the coding agent of Scheff of Staff, from branch `" + rec.branch + "`. The summary above is the engine's own words; a person reviews before anything merges.\n")
+	return b.String()
+}
+
+// prComment is a later run's note on the thread's pull request: the
+// run's number and outcome, its answer, and the same metadata footer.
+func (rec *record) prComment() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "**Run %d** · %s · %d commits, %d files · %s\n\n", rec.runNo, rec.entryOutcome(), rec.commits(), len(rec.files()), rec.checksSummary())
+	if rec.answer != "" {
+		b.WriteString(rec.answer + "\n\n")
+	} else {
+		b.WriteString("(The engine left no summary.)\n\n")
+	}
+	b.WriteString("---\n")
+	fmt.Fprintf(&b, "`%s` · run `%s` · %s\n\nPosted by scheff-coder; the text above is the engine's own words.\n", rec.slug, rec.runID, rec.engineLine())
 	return b.String()
 }
 

@@ -42,6 +42,12 @@ type Config struct {
 	MaxTurns            int      `json:"max_turns"`
 	MaxFilesChanged     int      `json:"max_files_changed"`
 	DenyPaths           []string `json:"deny_paths"`
+	// A thread (a task's runs together) has a budget of its own, each run
+	// a slice of it; runs started without the operator stop after
+	// MaxAutoRuns in a row.
+	DefaultThreadBudgetUSD float64 `json:"default_thread_budget_usd"`
+	ThreadBudgetCeilingUSD float64 `json:"thread_budget_ceiling_usd"`
+	MaxAutoRuns            int     `json:"max_auto_runs"`
 }
 
 // DefaultDenyPaths are the paths a pushed diff may never touch: a pull
@@ -51,9 +57,14 @@ var DefaultDenyPaths = []string{".github/**", "*.pem", "*.key", ".env*"}
 
 // Limits on the limits, so a settings typo cannot open the door.
 const (
-	maxRunsCeiling = 4
-	minPrompt      = 20
-	maxPrompt      = 4000
+	maxRunsCeiling       = 4
+	minPrompt            = 20
+	maxPrompt            = 4000
+	threadCeilingCeiling = 500
+	maxAutoRunsCeiling   = 10
+	defaultMaxAutoRuns   = 3
+	defaultThreadBudget  = 20
+	defaultThreadCeiling = 50
 )
 
 // RepoRe is the shape of a GitHub owner/name.
@@ -113,6 +124,15 @@ func (c *Config) defaults() {
 	if c.DenyPaths == nil {
 		c.DenyPaths = append([]string(nil), DefaultDenyPaths...)
 	}
+	if c.DefaultThreadBudgetUSD == 0 {
+		c.DefaultThreadBudgetUSD = max(defaultThreadBudget, c.DefaultBudgetUSD)
+	}
+	if c.ThreadBudgetCeilingUSD == 0 {
+		c.ThreadBudgetCeilingUSD = max(defaultThreadCeiling, c.DefaultThreadBudgetUSD, c.BudgetCeilingUSD)
+	}
+	if c.MaxAutoRuns == 0 {
+		c.MaxAutoRuns = defaultMaxAutoRuns
+	}
 	for i := range c.Repos {
 		if c.Repos[i].Base == "" {
 			c.Repos[i].Base = "main"
@@ -166,6 +186,15 @@ func (c *Config) Validate() error {
 	if len(c.DenyPaths) == 0 {
 		return errors.New("deny_paths must not be empty")
 	}
+	if c.DefaultThreadBudgetUSD < c.DefaultBudgetUSD || c.ThreadBudgetCeilingUSD < c.DefaultThreadBudgetUSD {
+		return errors.New("thread budgets: default_thread_budget_usd must be at least default_budget_usd, and thread_budget_ceiling_usd at least that")
+	}
+	if c.ThreadBudgetCeilingUSD < c.BudgetCeilingUSD || c.ThreadBudgetCeilingUSD > threadCeilingCeiling {
+		return fmt.Errorf("thread_budget_ceiling_usd must be between budget_ceiling_usd and %d", threadCeilingCeiling)
+	}
+	if c.MaxAutoRuns < 1 || c.MaxAutoRuns > maxAutoRunsCeiling {
+		return fmt.Errorf("max_auto_runs must be between 1 and %d", maxAutoRunsCeiling)
+	}
 	return nil
 }
 
@@ -212,6 +241,8 @@ type Proposal struct {
 	Prompt       string
 	BudgetUSD    float64
 	TimeLimitMin int
+	// ThreadBudgetUSD is the whole thread's budget; at least one run's.
+	ThreadBudgetUSD float64
 }
 
 // Normalize applies the defaults to a proposal and validates it against
@@ -254,6 +285,13 @@ func (c *Config) Normalize(p Proposal) (Proposal, error) {
 	if p.TimeLimitMin < 0 || p.TimeLimitMin > c.MaxTimeLimitMin {
 		return p, fmt.Errorf("time_limit_min must be between 1 and %d", c.MaxTimeLimitMin)
 	}
+	if p.ThreadBudgetUSD == 0 {
+		p.ThreadBudgetUSD = c.DefaultThreadBudgetUSD
+	}
+	if p.ThreadBudgetUSD < 0 || p.ThreadBudgetUSD > c.ThreadBudgetCeilingUSD {
+		return p, fmt.Errorf("thread_budget_usd must be between 0 and %g", c.ThreadBudgetCeilingUSD)
+	}
+	p.ThreadBudgetUSD = max(p.ThreadBudgetUSD, p.BudgetUSD)
 	return p, nil
 }
 

@@ -26,6 +26,10 @@ var (
 	ErrUnsafe = errors.New("unsafe")
 	// ErrNoCommits is a run that changed nothing.
 	ErrNoCommits = errors.New("no commits")
+	// ErrBranchMoved is a later run of a thread whose branch gained
+	// commits while it worked (the operator pushed): its commits would not
+	// fast-forward.
+	ErrBranchMoved = errors.New("the branch changed while the run worked")
 )
 
 // Opts is one application.
@@ -37,6 +41,9 @@ type Opts struct {
 	Bundle   string   // the bundle file from the sandbox
 	Env      []string // git's environment: proxy if any, no prompts
 	Git      string   // the git executable; default "git"
+	// Continue applies a later run of a thread: the service clones the
+	// pushed branch, and the bundle must fast-forward it.
+	Continue bool
 }
 
 // Applied is the bundle in the service's clone.
@@ -45,7 +52,7 @@ type Applied struct {
 	RepoDir string
 	Base    string
 	Branch  string
-	BaseSHA string
+	BaseSHA string // where the run started: base's tip, or the pushed branch's for a continuation
 	Head    string
 	Commits int
 	Files   []string
@@ -83,24 +90,41 @@ func Apply(ctx context.Context, o Opts) (*Applied, error) {
 	if a.git == "" {
 		a.git = "git"
 	}
-	if _, err := a.run(ctx, o.Dir, a.env, "clone", "--quiet", "--bare", "--branch", o.Base, "--single-branch", "--", o.CloneURL, "repo.git"); err != nil {
+	from := o.Base
+	if o.Continue {
+		from = o.Branch
+	}
+	if _, err := a.run(ctx, o.Dir, a.env, "clone", "--quiet", "--bare", "--branch", from, "--single-branch", "--", o.CloneURL, "repo.git"); err != nil {
 		return nil, err
 	}
 	if _, err := a.run(ctx, a.RepoDir, a.env, "bundle", "verify", "--quiet", bundlePath); err != nil {
-		return nil, fmt.Errorf("bundle does not apply to %s: %w", o.Base, err)
+		return nil, fmt.Errorf("bundle does not apply to %s: %w", from, err)
 	}
 	ref := "refs/heads/" + o.Branch
-	if _, err := a.run(ctx, a.RepoDir, a.env, "fetch", "--quiet", "--", bundlePath, ref+":"+ref); err != nil {
+	if a.BaseSHA, err = a.run(ctx, a.RepoDir, a.env, "rev-parse", "--verify", "refs/heads/"+from); err != nil {
 		return nil, err
 	}
-	if a.BaseSHA, err = a.run(ctx, a.RepoDir, a.env, "rev-parse", "--verify", "refs/heads/"+o.Base); err != nil {
+	// The bundle's branch lands on a ref of its own first, so a
+	// continuation can check it builds on the branch as it is now.
+	const landing = "refs/coder/run"
+	if _, err := a.run(ctx, a.RepoDir, a.env, "fetch", "--quiet", "--", bundlePath, ref+":"+landing); err != nil {
 		return nil, err
 	}
-	if a.Head, err = a.run(ctx, a.RepoDir, a.env, "rev-parse", "--verify", ref); err != nil {
+	if a.Head, err = a.run(ctx, a.RepoDir, a.env, "rev-parse", "--verify", landing); err != nil {
 		return nil, err
 	}
 	if _, err := a.run(ctx, a.RepoDir, a.env, "merge-base", "--is-ancestor", a.BaseSHA, a.Head); err != nil {
+		if o.Continue {
+			return nil, fmt.Errorf("bundle: %w", ErrBranchMoved)
+		}
 		return nil, fmt.Errorf("bundle: %s does not build on %s", o.Branch, o.Base)
+	}
+	if o.Continue {
+		if _, err := a.run(ctx, a.RepoDir, a.env, "update-ref", ref, a.Head, a.BaseSHA); err != nil {
+			return nil, err
+		}
+	} else if _, err := a.run(ctx, a.RepoDir, a.env, "update-ref", ref, a.Head, ""); err != nil {
+		return nil, err
 	}
 	count, err := a.run(ctx, a.RepoDir, a.env, "rev-list", "--count", a.BaseSHA+".."+a.Head)
 	if err != nil {
