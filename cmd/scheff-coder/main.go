@@ -32,6 +32,7 @@ import (
 	"github.com/scheff-of-staff/scheff-coder/internal/litellm"
 	"github.com/scheff-of-staff/scheff-coder/internal/queue"
 	"github.com/scheff-of-staff/scheff-coder/internal/runner"
+	"github.com/scheff-of-staff/scheff-coder/internal/sandbox"
 	"github.com/scheff-of-staff/scheff-coder/internal/sandboxclient"
 	"github.com/scheff-of-staff/scheff-coder/internal/vaultfs"
 )
@@ -86,6 +87,8 @@ func main() {
 		return nil, len(approved)
 	}
 	sandboxState := func() string { return "unconfigured" }
+	var stopRun func(context.Context, string) error
+	var liveRun func(context.Context, string) (sandbox.Status, error)
 	run, why := buildRunner(v, cfg, logger)
 	if run == nil {
 		logger.Warn("coder.runs_off", "reason", why)
@@ -93,6 +96,7 @@ func main() {
 		q := queue.New(v, run, cfg.MaxRuns, time.Minute, logger)
 		go q.Run(ctx)
 		enqueue, state = q.Enqueue, q.State
+		stopRun, liveRun = run.Sandbox.Stop, run.Sandbox.Status
 		sandboxState = func() string {
 			hctx, hcancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer hcancel()
@@ -120,6 +124,8 @@ func main() {
 		Logger:  logger,
 		State:   state,
 		Sandbox: sandboxState,
+		Stop:    stopRun,
+		Live:    liveRun,
 	}.Register(mux)
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

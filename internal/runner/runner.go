@@ -80,10 +80,6 @@ type run struct {
 	approvedAt                string
 }
 
-// minRunUSD is the least a thread must have left to start a run, or to
-// run on automatically.
-const minRunUSD = 0.10
-
 // Run works one approved project: one run of its thread. It returns an
 // error only when the project could not be read or was not approved;
 // every other outcome is recorded in the vault (the operator's turn, the
@@ -118,7 +114,7 @@ func (r *Runner) Run(ctx context.Context, slug string) error {
 	}
 	x.budget = clampF(p.BudgetUSD, r.Config.DefaultBudgetUSD, r.Config.BudgetCeilingUSD)
 	x.timeLimit = clampI(p.TimeLimitMin, r.Config.DefaultTimeLimitMin, r.Config.MaxTimeLimitMin)
-	x.threadBudget = clampF(p.ThreadBudgetUSD, r.Config.DefaultThreadBudgetUSD, r.Config.ThreadBudgetCeilingUSD)
+	x.threadBudget = r.Config.ThreadBudget(p.ThreadBudgetUSD)
 	x.spentBefore, x.runNo, x.autoRuns = p.SpendUSD, p.Runs+1, p.AutoRuns
 	x.prNumber, _ = strconv.Atoi(p.FM["pr_number"])
 	x.prURL = p.FM["pr_url"]
@@ -130,7 +126,7 @@ func (r *Runner) Run(ctx context.Context, slug string) error {
 
 	// 0. The thread's money: a spent thread stops before a key is made.
 	remaining := x.threadBudget - x.spentBefore
-	if remaining < minRunUSD {
+	if remaining < config.MinRunUSD {
 		note := fmt.Sprintf("the thread's budget is spent ($%s of $%s); raise it to go on", usd4(x.spentBefore), usd(x.threadBudget))
 		log.Info("coder.thread_spent", "spend_usd", x.spentBefore, "thread_budget_usd", x.threadBudget)
 		return r.transition(x, vaultfs.StatusBlocked, map[string]string{"blocked_reason": vaultfs.BlockedBudget, "your_turn_since": ts(r.now())}, "budget: "+note)
@@ -320,7 +316,7 @@ func (r *Runner) appendAnswer(x *run, rec *record, log *slog.Logger) {
 		}
 		b.WriteString(thread.Entry{At: at, Who: thread.Operator, Brief: true, Text: x.prompt}.Markdown())
 	}
-	b.WriteString(thread.Entry{At: rec.finished, Who: thread.Agent, RunID: x.runID, Outcome: rec.entryOutcome(), Text: rec.answer}.Markdown())
+	b.WriteString(thread.Entry{At: rec.finished, Who: thread.Agent, RunID: x.runID, Outcome: rec.entryOutcome(), Meta: rec.metaLine(), Text: rec.answer}.Markdown())
 	if err := r.Vault.AppendCodingFile(x.slug, "thread.md", thread.Header(x.slug, x.title), b.String()); err != nil {
 		log.Error("coder.thread_write", "err", err.Error())
 	}
@@ -364,7 +360,7 @@ func decide(rec *record, cfg *config.Config) (final, blockedReason, note string,
 			return vaultfs.StatusBlocked, vaultfs.BlockedAuto, "the run said continue but committed nothing", false, false
 		case rec.autoRuns >= cfg.MaxAutoRuns:
 			return vaultfs.StatusBlocked, vaultfs.BlockedAuto, fmt.Sprintf("%d automatic runs in a row; your turn", rec.autoRuns), true, false
-		case rec.remaining < minRunUSD:
+		case rec.remaining < config.MinRunUSD:
 			return vaultfs.StatusBlocked, vaultfs.BlockedBudget, "the thread's budget is spent; raise it to go on", true, false
 		}
 		return vaultfs.StatusApproved, "", "", true, false

@@ -237,6 +237,16 @@ func (rec *record) prBody() string {
 	return b.String()
 }
 
+// metaLine is the run in numbers, for its thread entry: commits, files,
+// checks, the gateway's spend, turns.
+func (rec *record) metaLine() string {
+	parts := []string{fmt.Sprintf("%d commits", rec.commits()), fmt.Sprintf("%d files", len(rec.files())), rec.checksSummary(), "$" + usd4(rec.spend)}
+	if e := rec.engine(); e != nil && e.Result != nil {
+		parts = append(parts, fmt.Sprintf("%d turns", e.Result.Turns))
+	}
+	return strings.Join(parts, " · ")
+}
+
 // prComment is a later run's note on the thread's pull request: the
 // run's number and outcome, its answer, and the same metadata footer.
 func (rec *record) prComment() string {

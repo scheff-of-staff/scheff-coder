@@ -65,3 +65,31 @@ func TestNormalize_ThreadBudget(t *testing.T) {
 		t.Errorf("thread budget under the run's: %v %v", p.ThreadBudgetUSD, err)
 	}
 }
+
+func TestValidPrompt(t *testing.T) {
+	if got, err := ValidPrompt("  Add an Undo affordance, with a test.\n"); err != nil || got != "Add an Undo affordance, with a test." {
+		t.Fatalf("ValidPrompt = %q, %v", got, err)
+	}
+	for name, p := range map[string]string{
+		"short":    "Undo.",
+		"long":     strings.Repeat("x", maxPrompt+1),
+		"nul":      "Add an Undo affordance\x00 with a test.",
+		"log line": "Add an Undo affordance, with a test.\n  ## Log  \n",
+	} {
+		if _, err := ValidPrompt(p); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestThreadBudget_DefaultsAndHoldsToTheCeiling(t *testing.T) {
+	c, err := Parse([]byte(`{"repos": [{"name": "scheff-of-staff/scheff-reader", "check": ["make check"]}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, x := range []struct{ in, want float64 }{{0, 20}, {-1, 20}, {35, 35}, {80, 50}} {
+		if got := c.ThreadBudget(x.in); got != x.want {
+			t.Errorf("ThreadBudget(%v) = %v, want %v", x.in, got, x.want)
+		}
+	}
+}

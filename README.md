@@ -16,7 +16,8 @@ repository allowlist and limits, the propose/approve API, the sandbox
 sandbox, the bundle check, the push and the draft pull request through a
 GitHub App; the egress proxy (below); and the loop: a task is a thread
 of runs on one branch, each ending in a question, a result or more to
-do. Replying through the API comes next. The hub's `coding` compose profile wires the three
+do, with the API to reply, close, stop and read a thread. The
+dashboard's coding page comes next. The hub's `coding` compose profile wires the three
 containers together. Until the gateway, the sandbox and the GitHub App
 are configured the service takes proposals and approvals, runs nothing,
 and says so in its log and on `/healthz`.
@@ -42,8 +43,9 @@ and says so in its log and on `/healthz`.
 | `done` | closed by the operator |
 
 `review`, `awaiting-input`, `blocked` and `failed` are **the operator's
-turn**: a reply queues the next run of the thread (back to `approved`),
-and closing it ends the thread (`done`).
+turn**: a reply (`POST /reply`) queues the next run of the thread (back
+to `approved`), and closing it (`POST /close`) ends the thread (`done`).
+The branch and the pull request stay as they are on close.
 
 Every change of state is one `## Log` bullet: time, state, counts, spend,
 the pull request link. Never a diff, never the prompt, never model output.
@@ -113,7 +115,7 @@ What ends a run and where the project lands:
 A run interrupted by a service restart is marked `failed` when the
 service starts again (a project in `preparing`, `working` or `pushing`
 cannot be live then); its sandbox run is left for inspection and the key
-expires on its own. Approve the project again to rerun it. The design has the full flow and the security
+expires on its own. Reply to the project to run it again. The design has the full flow and the security
 model.
 
 ## The project file
@@ -154,8 +156,8 @@ created through `POST /propose`. The service adds `approved_at`,
 `branch`, `started`, `finished`, `run_id`, `commits`, `files_changed`,
 `pr_url`, `pr_number` and, on a stop, `blocked_reason`; for the thread,
 `runs`, `outcome` (the last run's), `auto_runs` (automatic runs since the
-operator last wrote), `head` (the branch as last pushed) and
-`your_turn_since`. Under `04_Projects/<slug>/coding/` it keeps
+operator last wrote), `head` (the branch as last pushed),
+`your_turn_since`, `replied_at` and `closed_at`. Under `04_Projects/<slug>/coding/` it keeps
 `summary.md` (the last run's record) and `thread.md`. It writes
 nothing outside the project's front matter, its `## Log` and
 `04_Projects/<slug>/coding/`; its code refuses any other path.
@@ -168,7 +170,7 @@ Environment (see [config.example.env](config.example.env)):
 |---|---|---|
 | `CODER_LISTEN` | `:8080` | listen address |
 | `CODER_TOKEN` | required | shared secret, sent as `X-Coder-Token` (`CODER_ALLOW_NO_TOKEN=1` for local development only) |
-| `CODER_DASHBOARD_TOKEN` | | the dashboard's token: propose, approve, tasks; must differ from `CODER_TOKEN` |
+| `CODER_DASHBOARD_TOKEN` | | the dashboard's token, accepted on every route; must differ from `CODER_TOKEN` |
 | `CODER_VAULT_PATH` | `/vault/ScheffVault` | the vault root |
 | `CODER_CONFIG` | `/config/coder.json` | the settings file below |
 | `CODER_LITELLM_URL`, `CODER_LITELLM_KEY` | `http://litellm:4000`, | the gateway and a key allowed to mint keys (`/key/generate`, `/key/info`, `/key/delete`) |
@@ -209,9 +211,14 @@ dashboard's). Answers are JSON.
 
 | Route | Does |
 |---|---|
-| `POST /propose` `{"title","repo","prompt","slug"?,"base"?,"budget_usd"?,"time_limit_min"?}` | validates against the allowlist and the ceilings, writes the project file; `201` with the slug (derived from the title when not given), `400` on a bad proposal, `409` when the slug exists |
+| `POST /propose` `{"title","repo","prompt","slug"?,"base"?,"budget_usd"?,"time_limit_min"?,"thread_budget_usd"?}` | validates against the allowlist and the ceilings, writes the project file; `201` with the slug (derived from the title when not given), `400` on a bad proposal, `409` when the slug exists |
+| `POST /request` `{"slug","prompt"}` | replaces the brief while `proposed` (the same checks as a proposal); `409` after approval: from then on the brief is the record of what ran |
 | `POST /approve` `{"slug"}` | `proposed` → `approved`; `200` `{"queued": …}`, `404` unknown, `409` when not `proposed` |
-| `GET /tasks` | every coding project: slug, title, states, repository, branch, budget and spend, limits, timestamps, PR, blocked reason; never the prompt |
+| `POST /reply` `{"slug","message","thread_budget_usd"?}` | on the operator's turn: the message (1 to 4000 characters) goes into `thread.md` (after the brief, when no run wrote the file yet), the automatic-run count starts again, and the task is `approved` and queued; `thread_budget_usd` raises (or lowers) the thread's budget, above what it has spent and at most the ceiling. `400` when the thread has less than $0.10 left and the reply gives it no more; `409` when it is not the operator's turn. The Log says a reply came, never what it said |
+| `POST /close` `{"slug"}` | a proposal or a task on the operator's turn → `done`; `409` while a run is on |
+| `POST /stop` `{"slug"}` | asks the sandbox to stop a `preparing` or `working` run; `202`. The run ends as at a limit (`blocked: stopped`, its commits pushed). `409` when the sandbox has no such run yet or any more, `503` when runs are off |
+| `GET /tasks` | every coding project: slug, title, states, repository, branch, budget and spend, limits, timestamps, PR, blocked reason, and the thread's numbers (`thread_budget_usd`, `runs`, `auto_runs`, `outcome`, `head`, `your_turn`, `your_turn_since`); never the prompt |
+| `GET /tasks/{slug}` | one task: the same row, its `request` (the brief), its `thread` (each entry's time, who, run, outcome, numbers and text) and, while it runs, `live`: the sandbox's state, elapsed time, assistant turns, tool calls by tool, tool errors and denied calls, never the engine's words |
 | `GET /healthz` | `ok`, `version`, `running`, `pending`, `max_runs`, `model`, `repos`, `sandbox` (`unconfigured`, `unreachable`, or the sandbox's engine version and slots) |
 
 Prompts are 20 to 4000 characters; a base branch is a plain branch name

@@ -388,13 +388,19 @@ func (v *Vault) SetFields(slug string, fields map[string]string, note string) er
 // apply is the one writer of master files: lock, read, check, set the
 // fields in a stable order, append the bullet, write atomically.
 func (v *Vault) apply(slug string, check func(kv map[string]string) error, fields map[string]string, note string) error {
+	m := v.lock(slug)
+	m.Lock()
+	defer m.Unlock()
+	return v.applyLocked(slug, check, nil, fields, note)
+}
+
+// applyLocked is apply for a caller that holds the project's lock. edit,
+// when set, may change the body (after the check, before the bullet).
+func (v *Vault) applyLocked(slug string, check func(kv map[string]string) error, edit func(body string) (string, error), fields map[string]string, note string) error {
 	path, err := v.masterPath(slug)
 	if err != nil {
 		return err
 	}
-	m := v.lock(slug)
-	m.Lock()
-	defer m.Unlock()
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return err
@@ -409,6 +415,11 @@ func (v *Vault) apply(slug string, check func(kv map[string]string) error, field
 	}
 	if check != nil {
 		if err := check(kv); err != nil {
+			return err
+		}
+	}
+	if edit != nil {
+		if body, err = edit(body); err != nil {
 			return err
 		}
 	}
@@ -453,13 +464,85 @@ func (v *Vault) WriteCodingFile(slug, rel, content string) (string, error) {
 // subtree, creating it with header first when it doesn't exist. It holds
 // the project's lock, so the runner and the API never interleave.
 func (v *Vault) AppendCodingFile(slug, rel, header, text string) error {
+	m := v.lock(slug)
+	m.Lock()
+	defer m.Unlock()
+	return v.appendLocked(slug, rel, header, text)
+}
+
+// Reply is the operator's message on their turn, in one step under the
+// project's lock: the project must be in a your-turn state (ErrState
+// otherwise, and nothing is written); entry is appended to the thread
+// file (created with header), and the project moves to approved with
+// fields and a Log bullet. It returns the state the reply moved it from.
+func (v *Vault) Reply(slug, header, entry string, fields map[string]string, note string) (string, error) {
+	m := v.lock(slug)
+	m.Lock()
+	defer m.Unlock()
+	path, err := v.masterPath(slug)
+	if err != nil {
+		return "", err
+	}
+	raw, err := readHead(path, 1<<20)
+	if err != nil {
+		return "", err
+	}
+	fm, _, ok := splitFrontMatter(raw)
+	if !ok {
+		return "", fmt.Errorf("project %s has no front matter", slug)
+	}
+	kv := parseFM(fm)
+	from := kv["coding_status"]
+	if kv["kind"] != Kind {
+		return "", fmt.Errorf("%w: %s", ErrNotCoding, slug)
+	}
+	if !YourTurn(from) {
+		return from, fmt.Errorf("%w: %s is %q, not the operator's turn", ErrState, slug, from)
+	}
+	if err := v.appendLocked(slug, "thread.md", header, entry); err != nil {
+		return from, err
+	}
+	all := map[string]string{}
+	for k, val := range fields {
+		if k != "coding_status" && k != "status" {
+			all[k] = val
+		}
+	}
+	all["coding_status"], all["status"] = StatusApproved, CoarseStatus(StatusApproved)
+	text := StatusApproved
+	if note != "" {
+		text += " · " + note
+	}
+	return from, v.applyLocked(slug, func(kv map[string]string) error {
+		if kv["coding_status"] != from {
+			return fmt.Errorf("%w: %s changed under the reply", ErrState, slug)
+		}
+		return nil
+	}, nil, all, text)
+}
+
+// SetRequest replaces the brief (the ## Request section) while the project
+// is proposed; from approval on it is the record of what ran (ErrState).
+// The caller has validated the text.
+func (v *Vault) SetRequest(slug, request string) error {
+	m := v.lock(slug)
+	m.Lock()
+	defer m.Unlock()
+	return v.applyLocked(slug, func(kv map[string]string) error {
+		if kv["coding_status"] != StatusProposed {
+			return fmt.Errorf("%w: %s is %q, not proposed", ErrState, slug, kv["coding_status"])
+		}
+		return nil
+	}, func(body string) (string, error) {
+		return replaceRequest(body, request)
+	}, nil, "request edited")
+}
+
+func (v *Vault) appendLocked(slug, rel, header, text string) error {
 	path, err := v.codingPath(slug, rel)
 	if err != nil {
 		return err
 	}
-	m := v.lock(slug)
-	m.Lock()
-	defer m.Unlock()
 	if fi, err := os.Lstat(path); err == nil && !fi.Mode().IsRegular() {
 		return fmt.Errorf("%s is not a regular file", rel)
 	}
@@ -635,6 +718,30 @@ func firstH1(body string) string {
 		}
 	}
 	return ""
+}
+
+// replaceRequest puts request between the "## Request" heading and the
+// "## Log" heading.
+func replaceRequest(body, request string) (string, error) {
+	lines := strings.Split(body, "\n")
+	start, end := -1, len(lines)
+	for i, line := range lines {
+		t := strings.TrimSpace(line)
+		if start < 0 && t == "## Request" {
+			start = i
+			continue
+		}
+		if start >= 0 && t == "## Log" {
+			end = i
+			break
+		}
+	}
+	if start < 0 {
+		return "", errors.New("the project has no ## Request section")
+	}
+	out := append([]string{}, lines[:start+1]...)
+	out = append(out, "", strings.TrimSpace(request), "")
+	return strings.Join(append(out, lines[end:]...), "\n"), nil
 }
 
 // requestSection returns the text after the "## Request" heading up to
