@@ -9,15 +9,16 @@ and never touches `main`.
 
 Design: [scheff-of-staff/docs/coding-agent.md](https://github.com/scheff-of-staff/scheff-of-staff/blob/main/docs/coding-agent.md).
 
-**Status: C1 (service and sandbox) built; C3a (the loop) in progress.**
+**Status: C1 (service and sandbox) and the service side of C3a (the
+loop) built, as 0.2.0; the dashboard's coding page is next.**
 What exists: the coding project in the vault with its states, the
 repository allowlist and limits, the propose/approve API, the sandbox
 (below) and the run step: a LiteLLM key per run, the call to the
 sandbox, the bundle check, the push and the draft pull request through a
 GitHub App; the egress proxy (below); and the loop: a task is a thread
 of runs on one branch, each ending in a question, a result or more to
-do, with the API to reply, close, stop and read a thread. The
-dashboard's coding page comes next. The hub's `coding` compose profile wires the three
+do, with the API to reply, close, stop and read a thread. The hub's
+`coding` compose profile wires the three
 containers together. Until the gateway, the sandbox and the GitHub App
 are configured the service takes proposals and approvals, runs nothing,
 and says so in its log and on `/healthz`.
