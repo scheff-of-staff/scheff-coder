@@ -110,10 +110,11 @@ func NewFixture(t testing.TB) *Fixture {
 func (f *Fixture) CloneURL() string { return Engine(f, "").CloneURL(Repo) }
 
 // Git runs git in dir with the fixture's environment and fails the test
-// on error.
+// on error. Background housekeeping is off, so no detached git process
+// outlives the test's temporary folder.
 func (f *Fixture) Git(t testing.TB, dir string, args ...string) string {
 	t.Helper()
-	cmd := exec.Command("git", args...)
+	cmd := exec.Command("git", append([]string{"-c", "gc.auto=0", "-c", "maintenance.auto=false"}, args...)...)
 	cmd.Dir = dir
 	cmd.Env = f.Env
 	out, err := cmd.CombinedOutput()

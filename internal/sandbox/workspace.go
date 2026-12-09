@@ -105,7 +105,10 @@ func (w Workspace) clone(ctx context.Context, slug, cloneURL, from, newBranch st
 	if err := os.MkdirAll(TmpDir(home), 0o700); err != nil {
 		return Prepared{}, fmt.Errorf("prepare: %w", err)
 	}
-	if _, err := w.run(ctx, dir, env, "clone", "--quiet", "--branch", from, "--single-branch", "--", cloneURL, "repo"); err != nil {
+	// The clone turns off git's background housekeeping (for the engine's
+	// git too): a detached gc would race the wipe after the run.
+	if _, err := w.run(ctx, dir, env, "clone", "--quiet", "-c", "gc.auto=0", "-c", "maintenance.auto=false",
+		"--branch", from, "--single-branch", "--", cloneURL, "repo"); err != nil {
 		return Prepared{}, err
 	}
 	steps := [][]string{{"remote", "remove", "origin"}, {"config", "commit.gpgsign", "false"}}

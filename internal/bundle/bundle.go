@@ -94,7 +94,10 @@ func Apply(ctx context.Context, o Opts) (*Applied, error) {
 	if o.Continue {
 		from = o.Branch
 	}
-	if _, err := a.run(ctx, o.Dir, a.env, "clone", "--quiet", "--bare", "--branch", from, "--single-branch", "--", o.CloneURL, "repo.git"); err != nil {
+	// No background housekeeping in this clone: a detached gc after the
+	// bundle's fetch would race the cleanup after the run.
+	if _, err := a.run(ctx, o.Dir, a.env, "clone", "--quiet", "--bare", "-c", "gc.auto=0", "-c", "maintenance.auto=false",
+		"--branch", from, "--single-branch", "--", o.CloneURL, "repo.git"); err != nil {
 		return nil, err
 	}
 	if _, err := a.run(ctx, a.RepoDir, a.env, "bundle", "verify", "--quiet", bundlePath); err != nil {
