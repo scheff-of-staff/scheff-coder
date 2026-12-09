@@ -417,6 +417,9 @@ func (m *Manager) engine(ctx context.Context, r *Run, prep Prepared) (string, er
 	}}
 	cmd.Stdout = lines
 	if err := cmd.Start(); err != nil {
+		if ctx.Err() != nil { // stopped after the run turned working, before the engine started
+			return ReasonStopped, nil
+		}
 		return ReasonError, fmt.Errorf("engine: %w", err)
 	}
 	waitErr := cmd.Wait()
