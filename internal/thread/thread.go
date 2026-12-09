@@ -40,6 +40,7 @@ type Entry struct {
 	Brief   bool   // the operator's first entry: the task's brief
 	RunID   string // an agent entry's run
 	Outcome string // an agent entry's ending: done, question, continue, or "stopped: <reason>"
+	Meta    string // an agent entry's run, in numbers: commits, files, checks, spend, turns
 	Text    string
 }
 
@@ -68,6 +69,9 @@ func (e Entry) Markdown() string {
 		h += " · brief"
 	case e.Who == Agent:
 		h += " · run " + oneLine(e.RunID) + " · " + oneLine(e.Outcome)
+		if m := oneLine(e.Meta); m != "" {
+			h += " · " + m
+		}
 	}
 	return h + "\n\n" + escape(strings.TrimSpace(e.Text)) + "\n\n"
 }
@@ -98,7 +102,8 @@ func Parse(doc string) []Entry {
 				e.Brief = true
 			case e.Who == Agent && len(rest) >= 2 && strings.HasPrefix(rest[0], "run "):
 				e.RunID = strings.TrimPrefix(rest[0], "run ")
-				e.Outcome = strings.Join(rest[1:], " · ")
+				e.Outcome = rest[1]
+				e.Meta = strings.Join(rest[2:], " · ")
 			}
 			cur = &e
 			continue

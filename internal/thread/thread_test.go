@@ -117,3 +117,14 @@ func TestForPrompt_CutsALongAnswer(t *testing.T) {
 		t.Errorf("want the long answer cut and the newest kept:\n%.300s…", p)
 	}
 }
+
+func TestEntries_AnAgentEntryCarriesTheRunsMetadata(t *testing.T) {
+	e := Entry{At: t0, Who: Agent, RunID: "r1", Outcome: "stopped: time", Meta: "1 commits · 2 files · 1 checks passed · $1.0700 · 46 turns", Text: "Partway."}
+	out := Parse(Header("x", "X") + e.Markdown())
+	if len(out) != 1 || out[0].Outcome != "stopped: time" || out[0].Meta != e.Meta || out[0].Text != "Partway." {
+		t.Fatalf("parsed %+v", out)
+	}
+	if bare := Parse(Header("x", "X") + (Entry{At: t0, Who: Agent, RunID: "r1", Outcome: "done"}).Markdown()); bare[0].Meta != "" || bare[0].Outcome != "done" {
+		t.Fatalf("without metadata: %+v", bare[0])
+	}
+}

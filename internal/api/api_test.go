@@ -72,6 +72,7 @@ var fixedNow = time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 
 type harness struct {
 	vault   *vaultfs.Vault
+	svc     Service
 	mux     *http.ServeMux
 	queued  []string
 	sandbox string
@@ -96,8 +97,8 @@ func newHarness(t *testing.T, files map[string]string) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := &harness{vault: v, mux: http.NewServeMux(), sandbox: "unconfigured"}
-	Service{
+	h := &harness{vault: v, sandbox: "unconfigured"}
+	h.svc = Service{
 		Vault:   v,
 		Config:  cfg,
 		Enqueue: func(slug string) bool { h.queued = append(h.queued, slug); return true },
@@ -107,8 +108,15 @@ func newHarness(t *testing.T, files map[string]string) *harness {
 		State:   func() ([]string, int) { return []string{"busy"}, 3 },
 		Sandbox: func() string { return h.sandbox },
 		Now:     func() time.Time { return fixedNow },
-	}.Register(h.mux)
+	}
+	h.reregister()
 	return h
+}
+
+// reregister serves h.svc afresh, after a test changed it.
+func (h *harness) reregister() {
+	h.mux = http.NewServeMux()
+	h.svc.Register(h.mux)
 }
 
 type discard struct{}

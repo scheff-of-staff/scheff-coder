@@ -247,6 +247,38 @@ type Proposal struct {
 
 // Normalize applies the defaults to a proposal and validates it against
 // the allowlist and the ceilings. The error text is fit for a 400.
+// ValidPrompt trims a brief and checks it: minPrompt to maxPrompt bytes,
+// no NUL, and no line reading "## Log" (it would end the request section
+// of the project file).
+func ValidPrompt(prompt string) (string, error) {
+	prompt = strings.TrimSpace(prompt)
+	if n := len(prompt); n < minPrompt || n > maxPrompt {
+		return prompt, fmt.Errorf("prompt must be %d to %d characters, got %d", minPrompt, maxPrompt, n)
+	}
+	if strings.ContainsRune(prompt, 0) {
+		return prompt, errors.New("prompt contains a NUL byte")
+	}
+	for _, line := range strings.Split(prompt, "\n") {
+		if strings.TrimSpace(line) == "## Log" {
+			return prompt, errors.New("prompt may not contain a line reading \"## Log\" (it ends the request section)")
+		}
+	}
+	return prompt, nil
+}
+
+// MinRunUSD is the least a thread must have left to start a run, or to
+// run on automatically.
+const MinRunUSD = 0.10
+
+// ThreadBudget is a project's effective thread budget: its own value, or
+// the default when it has none, held to the ceiling.
+func (c *Config) ThreadBudget(v float64) float64 {
+	if v <= 0 {
+		v = c.DefaultThreadBudgetUSD
+	}
+	return min(v, c.ThreadBudgetCeilingUSD)
+}
+
 func (c *Config) Normalize(p Proposal) (Proposal, error) {
 	r, ok := c.Repo(p.Repo)
 	if !ok {
@@ -261,18 +293,11 @@ func (c *Config) Normalize(p Proposal) (Proposal, error) {
 	if strings.HasPrefix(p.Base, "coder/") {
 		return p, errors.New("base may not be one of the agent's own branches")
 	}
-	p.Prompt = strings.TrimSpace(p.Prompt)
-	if n := len(p.Prompt); n < minPrompt || n > maxPrompt {
-		return p, fmt.Errorf("prompt must be %d to %d characters, got %d", minPrompt, maxPrompt, n)
+	prompt, err := ValidPrompt(p.Prompt)
+	if err != nil {
+		return p, err
 	}
-	if strings.ContainsRune(p.Prompt, 0) {
-		return p, errors.New("prompt contains a NUL byte")
-	}
-	for _, line := range strings.Split(p.Prompt, "\n") {
-		if strings.TrimSpace(line) == "## Log" {
-			return p, errors.New("prompt may not contain a line reading \"## Log\" (it ends the request section)")
-		}
-	}
+	p.Prompt = prompt
 	if p.BudgetUSD == 0 {
 		p.BudgetUSD = c.DefaultBudgetUSD
 	}

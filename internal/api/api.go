@@ -1,9 +1,11 @@
 // Package api holds the service's HTTP handlers: proposing and approving
-// coding tasks, listing them, and the health check. Tokens are compared
+// coding tasks, listing them, the thread (reply, close, stop, the brief,
+// one task with its thread) and the health check. Tokens are compared
 // in constant time; every answer is JSON; logs carry metadata only.
 package api
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -16,6 +18,7 @@ import (
 	"time"
 
 	"github.com/scheff-of-staff/scheff-coder/internal/config"
+	"github.com/scheff-of-staff/scheff-coder/internal/sandbox"
 	"github.com/scheff-of-staff/scheff-coder/internal/vaultfs"
 )
 
@@ -38,7 +41,11 @@ type Service struct {
 	State func() (running []string, pending int)
 	// Sandbox reports the sandbox's reachability for /healthz.
 	Sandbox func() string
-	Now     func() time.Time
+	// Stop asks the sandbox to stop a slug's run; Live reads its status.
+	// Both are nil when runs are off.
+	Stop func(ctx context.Context, slug string) error
+	Live func(ctx context.Context, slug string) (sandbox.Status, error)
+	Now  func() time.Time
 }
 
 // DashboardToken returns the dashboard's token to accept, or "" and the
@@ -107,13 +114,29 @@ type task struct {
 	BlockedReason string  `json:"blocked_reason,omitempty"`
 	Commits       string  `json:"commits,omitempty"`
 	FilesChanged  string  `json:"files_changed,omitempty"`
+	// The thread: its budget (the effective one), runs so far, runs in a
+	// row without the operator, how the last run ended, the branch head,
+	// and since when it has been the operator's turn.
+	ThreadBudgetUSD float64 `json:"thread_budget_usd"`
+	Runs            int     `json:"runs"`
+	AutoRuns        int     `json:"auto_runs"`
+	Outcome         string  `json:"outcome,omitempty"`
+	Head            string  `json:"head,omitempty"`
+	YourTurn        bool    `json:"your_turn"`
+	YourTurnSince   string  `json:"your_turn_since,omitempty"`
 }
 
-func toTask(p *vaultfs.Project) task {
-	return task{Slug: p.Slug, Title: p.Title, CodingStatus: p.Status, Status: p.FM["status"], Repo: p.Repo, Base: p.Base,
+func (s Service) toTask(p *vaultfs.Project) task {
+	t := task{Slug: p.Slug, Title: p.Title, CodingStatus: p.Status, Status: p.FM["status"], Repo: p.Repo, Base: p.Base,
 		Branch: p.Branch, BudgetUSD: p.BudgetUSD, SpendUSD: p.SpendUSD, TimeLimitMin: p.TimeLimitMin, Created: p.FM["created"],
 		ApprovedAt: p.FM["approved_at"], Started: p.FM["started"], Finished: p.FM["finished"], PRURL: p.FM["pr_url"],
-		PRNumber: p.FM["pr_number"], BlockedReason: p.FM["blocked_reason"], Commits: p.FM["commits"], FilesChanged: p.FM["files_changed"]}
+		PRNumber: p.FM["pr_number"], BlockedReason: p.FM["blocked_reason"], Commits: p.FM["commits"], FilesChanged: p.FM["files_changed"],
+		ThreadBudgetUSD: s.Config.ThreadBudget(p.ThreadBudgetUSD), Runs: p.Runs, AutoRuns: p.AutoRuns, Outcome: p.FM["outcome"],
+		Head: p.FM["head"], YourTurn: vaultfs.YourTurn(p.Status)}
+	if t.YourTurn {
+		t.YourTurnSince = p.FM["your_turn_since"]
+	}
+	return t
 }
 
 func (s Service) now() time.Time {
@@ -158,17 +181,18 @@ func (s Service) Register(mux *http.ServeMux) {
 			return
 		}
 		var body struct {
-			Slug         string  `json:"slug"`
-			Title        string  `json:"title"`
-			Repo         string  `json:"repo"`
-			Base         string  `json:"base"`
-			Prompt       string  `json:"prompt"`
-			BudgetUSD    float64 `json:"budget_usd"`
-			TimeLimitMin int     `json:"time_limit_min"`
-			Source       string  `json:"source"`
+			Slug            string  `json:"slug"`
+			Title           string  `json:"title"`
+			Repo            string  `json:"repo"`
+			Base            string  `json:"base"`
+			Prompt          string  `json:"prompt"`
+			BudgetUSD       float64 `json:"budget_usd"`
+			TimeLimitMin    int     `json:"time_limit_min"`
+			ThreadBudgetUSD float64 `json:"thread_budget_usd"`
+			Source          string  `json:"source"`
 		}
 		if err := decode(w, r, 64<<10, &body); err != nil {
-			writeJSON(w, 400, map[string]string{"error": "body must be JSON with title, repo, prompt and optionally slug, base, budget_usd, time_limit_min"})
+			writeJSON(w, 400, map[string]string{"error": "body must be JSON with title, repo, prompt and optionally slug, base, budget_usd, time_limit_min, thread_budget_usd"})
 			return
 		}
 		title := strings.Join(strings.Fields(body.Title), " ")
@@ -184,7 +208,8 @@ func (s Service) Register(mux *http.ServeMux) {
 			writeJSON(w, 400, map[string]string{"error": "slug must be 1-40 lower-case letters, digits and hyphens (give one when the title yields none)"})
 			return
 		}
-		p, err := s.Config.Normalize(config.Proposal{Repo: body.Repo, Base: body.Base, Prompt: body.Prompt, BudgetUSD: body.BudgetUSD, TimeLimitMin: body.TimeLimitMin})
+		p, err := s.Config.Normalize(config.Proposal{Repo: body.Repo, Base: body.Base, Prompt: body.Prompt, BudgetUSD: body.BudgetUSD, TimeLimitMin: body.TimeLimitMin,
+			ThreadBudgetUSD: body.ThreadBudgetUSD})
 		if err != nil {
 			writeJSON(w, 400, map[string]string{"error": err.Error()})
 			return
@@ -194,7 +219,7 @@ func (s Service) Register(mux *http.ServeMux) {
 			source = body.Source
 		}
 		err = s.Vault.Create(slug, vaultfs.NewProject{Title: title, Request: p.Prompt, Repo: p.Repo, Base: p.Base, Model: s.Config.Model,
-			Source: source, BudgetUSD: p.BudgetUSD, TimeLimitMin: p.TimeLimitMin})
+			Source: source, BudgetUSD: p.BudgetUSD, TimeLimitMin: p.TimeLimitMin, ThreadBudgetUSD: p.ThreadBudgetUSD})
 		switch {
 		case errors.Is(err, vaultfs.ErrExists):
 			writeJSON(w, 409, map[string]string{"error": "a project with that slug exists", "slug": slug})
@@ -204,9 +229,9 @@ func (s Service) Register(mux *http.ServeMux) {
 			writeJSON(w, 500, map[string]string{"error": "could not write the project"})
 			return
 		}
-		s.logger().Info("coder.propose", "slug", slug, "repo", p.Repo, "base", p.Base, "budget_usd", p.BudgetUSD, "time_limit_min", p.TimeLimitMin, "source", source)
+		s.logger().Info("coder.propose", "slug", slug, "repo", p.Repo, "base", p.Base, "budget_usd", p.BudgetUSD, "time_limit_min", p.TimeLimitMin, "thread_budget_usd", p.ThreadBudgetUSD, "source", source)
 		writeJSON(w, 201, map[string]any{"slug": slug, "coding_status": vaultfs.StatusProposed, "repo": p.Repo, "base": p.Base,
-			"budget_usd": p.BudgetUSD, "time_limit_min": p.TimeLimitMin})
+			"budget_usd": p.BudgetUSD, "time_limit_min": p.TimeLimitMin, "thread_budget_usd": p.ThreadBudgetUSD})
 	})
 
 	mux.HandleFunc("POST /approve", func(w http.ResponseWriter, r *http.Request) {
@@ -268,7 +293,7 @@ func (s Service) Register(mux *http.ServeMux) {
 		tasks := []task{}
 		for _, slug := range slugs {
 			if p, err := s.Vault.Load(slug); err == nil {
-				tasks = append(tasks, toTask(p))
+				tasks = append(tasks, s.toTask(p))
 			}
 		}
 		sort.SliceStable(tasks, func(i, j int) bool {
@@ -279,4 +304,6 @@ func (s Service) Register(mux *http.ServeMux) {
 		})
 		writeJSON(w, 200, map[string]any{"tasks": tasks})
 	})
+
+	s.registerThread(mux)
 }

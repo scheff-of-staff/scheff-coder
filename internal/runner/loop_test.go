@@ -225,3 +225,16 @@ func TestLoop_TheThreadsBudgetCapsTheKeyAndThenStopsTheThread(t *testing.T) {
 		t.Error("the Log does not say why")
 	}
 }
+
+func TestLoop_TheAnswersEntryCarriesTheRunInNumbers(t *testing.T) {
+	keep := t.TempDir()
+	rg := newRig(t, endingBody(keep, true, `Done.\nOutcome: done`), []string{"true"})
+	rg.approved(t, "reader-undo")
+	if err := rg.r.Run(context.Background(), "reader-undo"); err != nil {
+		t.Fatal(err)
+	}
+	e := rg.thread(t, "reader-undo")
+	if len(e) != 2 || e[1].Meta != "1 commits · 1 files · 1 checks passed · $0.0195 · 3 turns" {
+		t.Fatalf("entry = %+v", e[len(e)-1])
+	}
+}

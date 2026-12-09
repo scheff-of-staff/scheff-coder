@@ -1,6 +1,7 @@
 package vaultfs
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -61,5 +62,51 @@ func TestAppendCodingFile_CreatesWithTheHeaderThenAppends(t *testing.T) {
 	}
 	if !strings.HasPrefix(read(t, v, "04_Projects/reader.md"), "---\ntype: project") {
 		t.Error("the master file was touched")
+	}
+}
+
+func TestReply_AppendsAndQueuesOnlyOnTheOperatorsTurn(t *testing.T) {
+	review := strings.Replace(fixture, "coding_status: proposed", "coding_status: review", 1)
+	v := setup(t, map[string]string{"reader.md": review, "busy.md": strings.Replace(fixture, "coding_status: proposed", "coding_status: working", 1)})
+	from, err := v.Reply("reader", "HEADER\n", "ENTRY\n", map[string]string{"auto_runs": "0"}, "reply · dashboard")
+	if err != nil || from != StatusReview {
+		t.Fatalf("reply: %q %v", from, err)
+	}
+	p, _ := v.Load("reader")
+	if p.Status != StatusApproved || p.FM["status"] != "active" || p.FM["auto_runs"] != "0" {
+		t.Fatalf("after reply: %s %v", p.Status, p.FM)
+	}
+	if got := read(t, v, "04_Projects/reader/coding/thread.md"); got != "HEADER\nENTRY\n" {
+		t.Fatalf("thread.md = %q", got)
+	}
+	if !strings.Contains(read(t, v, "04_Projects/reader.md"), "— coder: approved · reply · dashboard\n") {
+		t.Error("no Log bullet")
+	}
+	// Not the operator's turn: nothing is written.
+	for _, slug := range []string{"reader", "busy"} {
+		if _, err := v.Reply(slug, "HEADER\n", "AGAIN\n", nil, "reply"); !errors.Is(err, ErrState) {
+			t.Errorf("%s: err = %v, want ErrState", slug, err)
+		}
+	}
+	if got := read(t, v, "04_Projects/reader/coding/thread.md"); strings.Contains(got, "AGAIN") {
+		t.Error("a refused reply reached the thread")
+	}
+}
+
+func TestSetRequest_OnlyWhileProposed(t *testing.T) {
+	v := setup(t, map[string]string{"reader.md": fixture, "queued.md": strings.Replace(fixture, "coding_status: proposed", "coding_status: approved", 1)})
+	if err := v.SetRequest("reader", "Add Undo, and a test for it.\n\n### Notes\n\nKeep the shortcuts."); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := v.Load("reader")
+	if p.Request != "Add Undo, and a test for it.\n\n### Notes\n\nKeep the shortcuts." || p.Status != StatusProposed {
+		t.Fatalf("request = %q (%s)", p.Request, p.Status)
+	}
+	s := read(t, v, "04_Projects/reader.md")
+	if !strings.Contains(s, "— coder: proposed · file\n") || !strings.Contains(s, "— coder: request edited\n") || strings.Contains(s, "Keep the existing keyboard shortcuts.") {
+		t.Fatalf("file:\n%s", s)
+	}
+	if err := v.SetRequest("queued", "Something else entirely, please."); !errors.Is(err, ErrState) {
+		t.Errorf("an approved request was edited: %v", err)
 	}
 }
