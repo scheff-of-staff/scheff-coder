@@ -177,6 +177,21 @@ func (a *App) CreateDraftPR(ctx context.Context, token, repo string, pr PullRequ
 	return Created{Number: out.Number, URL: out.URL}, nil
 }
 
+// Comment adds a comment to a pull request: a later run's summary on the
+// thread's draft. The installation token's pull-requests permission
+// covers it.
+func (a *App) Comment(ctx context.Context, token, repo string, number int, body string) error {
+	switch {
+	case !repoRe.MatchString(repo):
+		return errors.New("github: repository must be owner/name")
+	case number <= 0:
+		return errors.New("github: a pull request number is required")
+	case token == "" || strings.TrimSpace(body) == "":
+		return errors.New("github: token and body are required")
+	}
+	return a.do(ctx, "Bearer "+token, http.MethodPost, fmt.Sprintf("/repos/%s/issues/%d/comments", repo, number), map[string]any{"body": body}, nil, []string{token})
+}
+
 // PushAuthHeader is the http.extraheader value that lets git push with an
 // installation token, so the token travels in the environment, not on a
 // command line or in a remote URL.

@@ -207,15 +207,23 @@ func TestRun_DenyPathIsNotPushed(t *testing.T) {
 	}
 }
 
-func TestRun_NothingCommittedBlocksNothing(t *testing.T) {
+// C3 (the loop): a run that changed nothing comes back with its answer
+// like any other, in review; C1 blocked it as "nothing".
+func TestRun_NothingCommittedComesBackWithTheAnswer(t *testing.T) {
 	rg := newRig(t, sandboxtest.NothingBody, []string{"test -f README.md"})
 	rg.approved(t, "reader-undo")
 	if err := rg.r.Run(context.Background(), "reader-undo"); err != nil {
 		t.Fatal(err)
 	}
 	p := rg.project(t, "reader-undo")
-	if p.Status != vaultfs.StatusBlocked || p.FM["blocked_reason"] != vaultfs.BlockedNothing || p.FM["commits"] != "0" {
+	if p.Status != vaultfs.StatusReview || p.FM["blocked_reason"] != "" || p.FM["commits"] != "0" || p.FM["pr_number"] != "" {
 		t.Fatalf("project = %s %v", p.Status, p.FM)
+	}
+	if tokens, prs := rg.gh.snapshot(); tokens != 0 || len(prs) != 0 {
+		t.Error("GitHub was asked for something with nothing to push")
+	}
+	if e := rg.thread(t, "reader-undo"); len(e) != 2 || e[1].Text != "Nothing to do: the feature exists." {
+		t.Errorf("thread = %+v", e)
 	}
 	if got := strings.Join(rg.f.Branches(t), ","); got != "main" {
 		t.Errorf("branches = %s", got)
@@ -379,10 +387,10 @@ func TestDecide(t *testing.T) {
 		final, why  string
 		push, newPR bool
 	}{
-		{"done, nothing", &record{reason: "done", status: sandbox.Status{Bundle: &sandbox.Bundle{}}}, "blocked", "nothing", false, false},
+		{"done, nothing", &record{reason: "done", status: sandbox.Status{Bundle: &sandbox.Bundle{}}}, "review", "", false, false},
 		{"budget, nothing", &record{reason: "budget", status: sandbox.Status{Bundle: &sandbox.Bundle{}}}, "blocked", "budget", false, false},
 		{"error, nothing", &record{reason: "error", status: sandbox.Status{Bundle: &sandbox.Bundle{}}}, "blocked", "error", false, false},
-		{"stopped, nothing", &record{reason: "stopped", status: sandbox.Status{Bundle: &sandbox.Bundle{}}}, "blocked", "error", false, false},
+		{"stopped, nothing", &record{reason: "stopped", status: sandbox.Status{Bundle: &sandbox.Bundle{}}}, "blocked", "stopped", false, false},
 		{"done, checks passed", &record{reason: "done", status: sandbox.Status{ChecksPassed: &yes}, applied: applied(1, "a.go")}, "review", "", true, true},
 		{"done, checks failed", &record{reason: "done", status: sandbox.Status{ChecksPassed: &no, Checks: []sandbox.Check{{Command: "x", ExitCode: 1}}}, applied: applied(1, "a.go")}, "blocked", "tests", true, false},
 		{"done, no checks", &record{reason: "done", applied: applied(1, "a.go")}, "blocked", "tests", true, false},
@@ -391,6 +399,17 @@ func TestDecide(t *testing.T) {
 		{"turns with work", &record{reason: "turns", applied: applied(2, "a.go")}, "blocked", "turns", true, false},
 		{"deny path", &record{reason: "done", status: sandbox.Status{ChecksPassed: &yes}, applied: applied(1, ".github/x.yml")}, "blocked", "unsafe", false, false},
 		{"too many files", &record{reason: "done", status: sandbox.Status{ChecksPassed: &yes}, applied: applied(1, many(201)...)}, "blocked", "unsafe", false, false},
+		// The loop's outcomes (C3).
+		{"question with work", &record{reason: "done", ending: "question", status: sandbox.Status{ChecksPassed: &no}, applied: applied(1, "a.go")}, "awaiting-input", "", true, false},
+		{"question, nothing", &record{reason: "done", ending: "question", status: sandbox.Status{Bundle: &sandbox.Bundle{}}}, "awaiting-input", "", false, false},
+		{"continue", &record{reason: "done", ending: "continue", remaining: 10, applied: applied(1, "a.go")}, "approved", "", true, false},
+		{"continue, failing checks", &record{reason: "done", ending: "continue", remaining: 10, status: sandbox.Status{ChecksPassed: &no}, applied: applied(1, "a.go")}, "approved", "", true, false},
+		{"continue, automatic runs used up", &record{reason: "done", ending: "continue", remaining: 10, autoRuns: 3, applied: applied(1, "a.go")}, "blocked", "auto", true, false},
+		{"continue, thread spent", &record{reason: "done", ending: "continue", remaining: 0.05, applied: applied(1, "a.go")}, "blocked", "budget", true, false},
+		{"continue, nothing", &record{reason: "done", ending: "continue", remaining: 10, status: sandbox.Status{Bundle: &sandbox.Bundle{}}}, "blocked", "auto", false, false},
+		{"continue, deny path", &record{reason: "done", ending: "continue", remaining: 10, applied: applied(1, ".github/x.yml")}, "blocked", "unsafe", false, false},
+		{"done said, checks passed", &record{reason: "done", ending: "done", status: sandbox.Status{ChecksPassed: &yes}, applied: applied(1, "a.go")}, "review", "", true, true},
+		{"time ignores the ending", &record{reason: "time", ending: "continue", remaining: 10, applied: applied(1, "a.go")}, "blocked", "time", true, false},
 	}
 	for _, c := range cases {
 		final, why, _, push, newPR := decide(c.rec, cfg)

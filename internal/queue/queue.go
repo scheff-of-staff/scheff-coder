@@ -8,9 +8,11 @@
 // guarantees a nudge plus a scan can never run a project twice.
 //
 // Slots: the sandbox works max_runs projects at once (a setting, 1 to
-// start). A run that stops to ask the operator returns and frees its
-// slot; the project waits in awaiting-input and is queued again by the
-// answer (C3).
+// start). A task is a thread of runs: a run that ends on the operator's
+// turn (a question, a result, a stop) frees its slot and the project
+// waits, holding nothing, until a reply approves it again. A run that
+// ends `continue` leaves the project approved, and the queue takes it
+// again at once rather than at the next scan.
 package queue
 
 import (
@@ -139,10 +141,13 @@ func (q *Queue) Run(ctx context.Context) {
 					delete(q.pending, slug)
 					q.running[slug] = true
 					q.mu.Unlock()
-					q.runOne(ctx, slug)
+					again := q.runOne(ctx, slug)
 					q.mu.Lock()
 					delete(q.running, slug)
 					q.mu.Unlock()
+					if again && ctx.Err() == nil {
+						q.Enqueue(slug)
+					}
 				}
 			}
 		}()
@@ -150,23 +155,28 @@ func (q *Queue) Run(ctx context.Context) {
 	wg.Wait()
 }
 
-func (q *Queue) runOne(ctx context.Context, slug string) {
+// runOne runs one project and reports whether it is approved again
+// afterwards, by a run of its own (the thread's run count moved): an
+// automatic continuation to queue at once. A runner that returns without
+// running leaves the count alone, so it can never loop here.
+func (q *Queue) runOne(ctx context.Context, slug string) bool {
 	p, err := q.Vault.Load(slug)
 	if err != nil {
 		q.Logger.Warn("coder.skip", "slug", slug, "err", err.Error())
-		return
+		return false
 	}
 	if p.Status != vaultfs.StatusApproved {
-		return // already handled by an earlier nudge or scan, or edited meanwhile
+		return false // already handled by an earlier nudge or scan, or edited meanwhile
 	}
 	q.Logger.Info("coder.start", "slug", slug, "repo", p.Repo, "budget_usd", p.BudgetUSD, "time_limit_min", p.TimeLimitMin)
 	err = q.Runner.Run(ctx, slug)
-	result := "error"
+	result, ran := "error", false
 	if err == nil {
 		result = "done"
 		if after, lerr := q.Vault.Load(slug); lerr == nil {
-			result = after.Status
+			result, ran = after.Status, after.Runs > p.Runs
 		}
 	}
 	q.Logger.Info("coder.end", "slug", slug, "result", result)
+	return ran && result == vaultfs.StatusApproved
 }

@@ -1,8 +1,11 @@
-// Package runner works one approved coding project from `approved` to
-// `review`, `blocked` or `failed`: a gateway key with the run's budget, the
-// run on the sandbox, the bundle fetched and checked, the branch pushed,
-// the draft pull request, and the record in the vault. It is the queue's
-// Runner.
+// Package runner works one run of an approved coding project's thread: a
+// gateway key with the run's budget (never more than the thread has
+// left), the run on the sandbox (from the base, or from the thread's
+// pushed branch), the bundle fetched and checked, the branch pushed, the
+// draft pull request opened or commented on, the answer added to the
+// thread, and the next state: the operator's turn (review,
+// awaiting-input, blocked), approved again for an automatic run, or
+// failed. It is the queue's Runner.
 package runner
 
 import (
@@ -22,6 +25,7 @@ import (
 	"github.com/scheff-of-staff/scheff-coder/internal/litellm"
 	"github.com/scheff-of-staff/scheff-coder/internal/sandbox"
 	"github.com/scheff-of-staff/scheff-coder/internal/sandboxclient"
+	"github.com/scheff-of-staff/scheff-coder/internal/thread"
 	"github.com/scheff-of-staff/scheff-coder/internal/vaultfs"
 )
 
@@ -64,11 +68,26 @@ type run struct {
 	timeLimit                                             int
 	started                                               time.Time
 	state                                                 string // the vault state the runner believes the project is in
+
+	// The thread (C3): its budget and what it had spent before this run,
+	// this run's number, the automatic runs since the operator wrote, the
+	// pull request it already has, and whether the branch is pushed.
+	threadBudget, spentBefore float64
+	runNo, autoRuns           int
+	prNumber                  int
+	prURL                     string
+	continued                 bool
+	approvedAt                string
 }
 
-// Run works one approved project. It returns an error only when the
-// project could not be read or was not approved; every other outcome is
-// recorded in the vault (review, blocked or failed) and returns nil.
+// minRunUSD is the least a thread must have left to start a run, or to
+// run on automatically.
+const minRunUSD = 0.10
+
+// Run works one approved project: one run of its thread. It returns an
+// error only when the project could not be read or was not approved;
+// every other outcome is recorded in the vault (the operator's turn, the
+// next automatic run, or failed) and returns nil.
 func (r *Runner) Run(ctx context.Context, slug string) error {
 	p, err := r.Vault.Load(slug)
 	if err != nil {
@@ -99,22 +118,44 @@ func (r *Runner) Run(ctx context.Context, slug string) error {
 	}
 	x.budget = clampF(p.BudgetUSD, r.Config.DefaultBudgetUSD, r.Config.BudgetCeilingUSD)
 	x.timeLimit = clampI(p.TimeLimitMin, r.Config.DefaultTimeLimitMin, r.Config.MaxTimeLimitMin)
+	x.threadBudget = clampF(p.ThreadBudgetUSD, r.Config.DefaultThreadBudgetUSD, r.Config.ThreadBudgetCeilingUSD)
+	x.spentBefore, x.runNo, x.autoRuns = p.SpendUSD, p.Runs+1, p.AutoRuns
+	x.prNumber, _ = strconv.Atoi(p.FM["pr_number"])
+	x.prURL = p.FM["pr_url"]
+	x.continued = p.FM["head"] != "" || x.prNumber > 0
+	x.approvedAt = p.FM["approved_at"]
+	if x.approvedAt == "" {
+		x.approvedAt = p.FM["created"]
+	}
+
+	// 0. The thread's money: a spent thread stops before a key is made.
+	remaining := x.threadBudget - x.spentBefore
+	if remaining < minRunUSD {
+		note := fmt.Sprintf("the thread's budget is spent ($%s of $%s); raise it to go on", usd4(x.spentBefore), usd(x.threadBudget))
+		log.Info("coder.thread_spent", "spend_usd", x.spentBefore, "thread_budget_usd", x.threadBudget)
+		return r.transition(x, vaultfs.StatusBlocked, map[string]string{"blocked_reason": vaultfs.BlockedBudget, "your_turn_since": ts(r.now())}, "budget: "+note)
+	}
+	keyBudget := min(x.budget, remaining)
+	threadText := r.threadForPrompt(slug, log)
 
 	// 1. Preparing: the key.
 	if err := r.transition(x, vaultfs.StatusPreparing, map[string]string{"started": ts(x.started), "branch": x.branch, "run_id": x.runID,
-		"budget_usd": usd(x.budget), "time_limit_min": strconv.Itoa(x.timeLimit)}, ""); err != nil {
+		"budget_usd": usd(x.budget), "thread_budget_usd": usd(x.threadBudget), "time_limit_min": strconv.Itoa(x.timeLimit),
+		"runs": strconv.Itoa(x.runNo)}, runLabel(x)); err != nil {
 		return err
 	}
-	key, err := r.LiteLLM.Generate(ctx, litellm.KeySpec{Alias: "coder-" + slug + "-" + x.runID, BudgetUSD: x.budget,
+	key, err := r.LiteLLM.Generate(ctx, litellm.KeySpec{Alias: "coder-" + slug + "-" + x.runID, BudgetUSD: keyBudget,
 		Duration: strconv.Itoa(x.timeLimit+keyLifeMarginMin) + "m", Models: []string{x.model}, Metadata: map[string]string{"slug": slug, "purpose": "scheff-coder"}})
 	if err != nil {
 		return r.fail(x, log, "gateway key: "+err.Error())
 	}
 	defer r.deleteKey(key.Key, log)
 
-	// 2. The sandbox run.
+	// 2. The sandbox run: a thread's first run from the base, a later one
+	// from the pushed branch, with the thread so far.
 	spec := sandbox.RunSpec{Slug: slug, Repo: x.repo, Base: x.base, Branch: x.branch, Title: x.title, Prompt: x.prompt, Check: x.check, Allow: x.allow,
-		Key: key.Key, Model: x.model, MaxTurns: r.Config.MaxTurns, TimeLimitMin: x.timeLimit, BudgetUSD: x.budget}
+		Key: key.Key, Model: x.model, MaxTurns: r.Config.MaxTurns, TimeLimitMin: x.timeLimit, BudgetUSD: keyBudget,
+		Continue: x.continued, Thread: threadText}
 	_, err = r.Sandbox.Start(ctx, spec)
 	if errors.Is(err, sandboxclient.ErrExists) {
 		// A run left behind by an earlier service: discard it and start over.
@@ -134,12 +175,19 @@ func (r *Runner) Run(ctx context.Context, slug string) error {
 		return r.fail(x, log, err.Error())
 	}
 
-	// 3. Collect: spend, the bundle, the sandbox's folder.
-	rec := &record{slug: slug, runID: x.runID, title: x.title, repo: x.repo, base: x.base, branch: x.branch, status: st, reason: st.StopReason}
+	// 3. Collect: spend, the answer and its outcome, the bundle, the
+	// sandbox's folder.
+	rec := &record{slug: slug, runID: x.runID, title: x.title, repo: x.repo, base: x.base, branch: x.branch, status: st, reason: st.StopReason,
+		runNo: x.runNo, autoRuns: x.autoRuns}
 	if stoppedByService {
 		rec.reason = sandbox.ReasonTime
 	}
+	rec.answer = strings.TrimSpace(st.FinalText)
+	if rec.reason == sandbox.ReasonDone {
+		rec.ending, rec.answer, _ = thread.ParseOutcome(st.FinalText)
+	}
 	rec.spend, rec.spendSource = r.spend(ctx, key.Key, st)
+	rec.remaining = x.threadBudget - x.spentBefore - rec.spend
 	commits := 0
 	if st.Bundle != nil {
 		commits = st.Bundle.Commits
@@ -154,8 +202,11 @@ func (r *Runner) Run(ctx context.Context, slug string) error {
 		}
 		defer os.Remove(dst)
 		applied, err := bundle.Apply(ctx, bundle.Opts{Dir: filepath.Join(r.Work, slug+"-"+x.runID), CloneURL: r.cloneURL(x.repo),
-			Base: x.base, Branch: x.branch, Bundle: dst, Env: r.GitEnv})
+			Base: x.base, Branch: x.branch, Bundle: dst, Env: r.GitEnv, Continue: x.continued})
 		if err != nil {
+			if errors.Is(err, bundle.ErrBranchMoved) {
+				return r.fail(x, log, "the branch gained commits while the run worked, so its own were not pushed; reply to run again from the branch as it is")
+			}
 			return r.fail(x, log, "bundle: "+err.Error())
 		}
 		defer applied.Cleanup()
@@ -163,10 +214,12 @@ func (r *Runner) Run(ctx context.Context, slug string) error {
 	}
 	r.discard(slug, log)
 
-	// 4. Decide, push, open the pull request, record.
+	// 4. Decide, push, open or comment on the pull request, record.
 	final, blockedReason, note, push, openPR := decide(rec, r.Config)
 	rec.state, rec.blockedReason, rec.note = final, blockedReason, note
-	fields := map[string]string{"spend_usd": usd4(rec.spend), "commits": strconv.Itoa(rec.commits()), "files_changed": strconv.Itoa(len(rec.files()))}
+	fields := map[string]string{"spend_usd": usd4(x.spentBefore + rec.spend), "commits": strconv.Itoa(rec.commits()),
+		"files_changed": strconv.Itoa(len(rec.files())), "outcome": rec.entryOutcome()}
+	rec.prNumber, rec.prURL = x.prNumber, x.prURL
 	if push {
 		if err := r.transition(x, vaultfs.StatusPushing, nil, fmt.Sprintf("%d commits, %d files", rec.commits(), len(rec.files()))); err != nil {
 			return err
@@ -179,12 +232,20 @@ func (r *Runner) Run(ctx context.Context, slug string) error {
 			return r.fail(x, log, "push: "+err.Error())
 		}
 		rec.pushed = true
-		log.Info("coder.pushed", "branch", x.branch, "commits", rec.commits(), "files", len(rec.files()))
-		if openPR {
+		fields["head"] = rec.applied.Head
+		log.Info("coder.pushed", "branch", x.branch, "commits", rec.commits(), "files", len(rec.files()), "continued", x.continued)
+		switch {
+		case x.prNumber > 0:
+			// The thread's pull request exists: this run's summary goes on it.
+			if err := r.GitHub.Comment(ctx, tok.Value, x.repo, x.prNumber, rec.prComment()); err != nil {
+				log.Warn("coder.pr_comment", "pr", x.prNumber, "err", err.Error())
+			}
+		case openPR:
 			created, err := r.GitHub.CreateDraftPR(ctx, tok.Value, x.repo, github.PullRequest{Title: x.title, Head: x.branch, Base: x.base, Body: rec.prBody()})
 			if err != nil {
 				rec.finished = r.now()
 				r.writeSummary(rec, log)
+				r.appendAnswer(x, rec, log)
 				return r.fail(x, log, "pull request (the branch is pushed): "+err.Error())
 			}
 			rec.prURL, rec.prNumber = created.URL, created.Number
@@ -195,51 +256,126 @@ func (r *Runner) Run(ctx context.Context, slug string) error {
 	rec.finished = r.now()
 	fields["finished"] = ts(rec.finished)
 	r.writeSummary(rec, log)
-	if final == vaultfs.StatusReview {
-		if err := r.transition(x, vaultfs.StatusReview, fields, fmt.Sprintf("draft PR #%d", rec.prNumber)); err != nil {
-			return err
+	r.appendAnswer(x, rec, log)
+	logNote := ""
+	switch final {
+	case vaultfs.StatusApproved:
+		fields["auto_runs"] = strconv.Itoa(x.autoRuns + 1)
+		logNote = fmt.Sprintf("continuing automatically (%d of %d)", x.autoRuns+1, r.Config.MaxAutoRuns)
+	case vaultfs.StatusReview:
+		logNote = "the answer is in the thread"
+		if rec.prNumber > 0 {
+			logNote = fmt.Sprintf("draft PR #%d", rec.prNumber)
 		}
-	} else {
+	case vaultfs.StatusAwaiting:
+		logNote = "a question for the operator"
+	case vaultfs.StatusBlocked:
 		fields["blocked_reason"] = blockedReason
-		logNote := blockedReason
+		logNote = blockedReason
 		if note != "" {
 			logNote += ": " + note
 		}
-		if err := r.transition(x, vaultfs.StatusBlocked, fields, logNote); err != nil {
-			return err
-		}
 	}
-	log.Info("coder.run_end", "state", final, "blocked_reason", blockedReason, "commits", rec.commits(), "files", len(rec.files()),
-		"spend_usd", rec.spend, "pushed", rec.pushed, "pr", rec.prNumber, "elapsed_ms", rec.finished.Sub(x.started).Milliseconds())
+	if vaultfs.YourTurn(final) {
+		fields["your_turn_since"] = ts(rec.finished)
+	}
+	if err := r.transition(x, final, fields, logNote); err != nil {
+		return err
+	}
+	log.Info("coder.run_end", "state", final, "blocked_reason", blockedReason, "outcome", rec.entryOutcome(), "run", x.runNo,
+		"commits", rec.commits(), "files", len(rec.files()), "spend_usd", rec.spend, "pushed", rec.pushed, "pr", rec.prNumber,
+		"elapsed_ms", rec.finished.Sub(x.started).Milliseconds())
 	return nil
 }
 
-// decide maps what the sandbox reported to the project's end state: the
-// final state, the blocked reason, a note for the Log, whether to push and
-// whether to open a pull request.
+// runLabel is the preparing bullet's note: which run of the thread.
+func runLabel(x *run) string {
+	if x.continued {
+		return fmt.Sprintf("run %d, from the thread's branch", x.runNo)
+	}
+	return fmt.Sprintf("run %d", x.runNo)
+}
+
+// threadForPrompt reads the thread file and renders what the run is sent;
+// "" when there is none yet.
+func (r *Runner) threadForPrompt(slug string, log *slog.Logger) string {
+	doc, err := r.Vault.ReadCodingFile(slug, "thread.md")
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Warn("coder.thread_read", "err", err.Error())
+		}
+		return ""
+	}
+	return thread.ForPrompt(thread.Parse(doc), sandbox.MaxThread)
+}
+
+// appendAnswer adds the run's answer to the thread file, starting the file
+// with the brief when this is the thread's first entry from the agent.
+func (r *Runner) appendAnswer(x *run, rec *record, log *slog.Logger) {
+	var b strings.Builder
+	if _, err := r.Vault.ReadCodingFile(x.slug, "thread.md"); errors.Is(err, os.ErrNotExist) {
+		at, perr := time.Parse(time.RFC3339, x.approvedAt)
+		if perr != nil {
+			at = x.started
+		}
+		b.WriteString(thread.Entry{At: at, Who: thread.Operator, Brief: true, Text: x.prompt}.Markdown())
+	}
+	b.WriteString(thread.Entry{At: rec.finished, Who: thread.Agent, RunID: x.runID, Outcome: rec.entryOutcome(), Text: rec.answer}.Markdown())
+	if err := r.Vault.AppendCodingFile(x.slug, "thread.md", thread.Header(x.slug, x.title), b.String()); err != nil {
+		log.Error("coder.thread_write", "err", err.Error())
+	}
+}
+
+// decide maps what the sandbox reported, and the outcome the engine
+// ended with, to the thread's next state: the state, the blocked reason,
+// a note for the Log, whether to push and whether to open the pull
+// request (when the thread has none yet).
+//
+// A run stopped by a limit or an error is blocked whatever it said. A run
+// that finished: `question` waits for the operator; `continue` runs on
+// automatically while the thread has money, automatic runs left and the
+// run committed something; `done` (or no outcome line) is review when the
+// checks pass or nothing changed, and blocked on failed checks otherwise.
+// A diff that touches a deny path is never pushed.
 func decide(rec *record, cfg *config.Config) (final, blockedReason, note string, push, openPR bool) {
 	commits := rec.commits()
 	checksPassed := rec.status.ChecksPassed != nil && *rec.status.ChecksPassed
-	if commits == 0 {
-		if rec.reason == sandbox.ReasonDone {
-			return vaultfs.StatusBlocked, vaultfs.BlockedNothing, "the engine made no commits", false, false
+	if commits > 0 {
+		if err := rec.applied.Check(cfg.DenyPaths, cfg.MaxFilesChanged); err != nil {
+			return vaultfs.StatusBlocked, vaultfs.BlockedUnsafe, strings.TrimPrefix(err.Error(), "unsafe: "), false, false
 		}
-		return vaultfs.StatusBlocked, blockedFor(rec.reason), "no commits", false, false
 	}
-	if err := rec.applied.Check(cfg.DenyPaths, cfg.MaxFilesChanged); err != nil {
-		return vaultfs.StatusBlocked, vaultfs.BlockedUnsafe, strings.TrimPrefix(err.Error(), "unsafe: "), false, false
+	if rec.reason != sandbox.ReasonDone {
+		if commits == 0 {
+			return vaultfs.StatusBlocked, blockedFor(rec.reason), "no commits", false, false
+		}
+		note = "the branch is pushed with " + strconv.Itoa(commits) + " commits"
+		if len(rec.status.Checks) > 0 {
+			note += "; " + rec.checksSummary()
+		}
+		return vaultfs.StatusBlocked, blockedFor(rec.reason), note, true, false
+	}
+	switch rec.ending {
+	case thread.OutcomeQuestion:
+		return vaultfs.StatusAwaiting, "", "", commits > 0, false
+	case thread.OutcomeContinue:
+		switch {
+		case commits == 0:
+			return vaultfs.StatusBlocked, vaultfs.BlockedAuto, "the run said continue but committed nothing", false, false
+		case rec.autoRuns >= cfg.MaxAutoRuns:
+			return vaultfs.StatusBlocked, vaultfs.BlockedAuto, fmt.Sprintf("%d automatic runs in a row; your turn", rec.autoRuns), true, false
+		case rec.remaining < minRunUSD:
+			return vaultfs.StatusBlocked, vaultfs.BlockedBudget, "the thread's budget is spent; raise it to go on", true, false
+		}
+		return vaultfs.StatusApproved, "", "", true, false
 	}
 	switch {
-	case rec.reason == sandbox.ReasonDone && checksPassed:
+	case commits == 0:
+		return vaultfs.StatusReview, "", "", false, false
+	case checksPassed:
 		return vaultfs.StatusReview, "", "", true, true
-	case rec.reason == sandbox.ReasonDone:
-		return vaultfs.StatusBlocked, vaultfs.BlockedTests, rec.checksSummary() + "; the branch is pushed", true, false
 	}
-	note = "the branch is pushed with " + strconv.Itoa(commits) + " commits"
-	if len(rec.status.Checks) > 0 {
-		note += "; " + rec.checksSummary()
-	}
-	return vaultfs.StatusBlocked, blockedFor(rec.reason), note, true, false
+	return vaultfs.StatusBlocked, vaultfs.BlockedTests, rec.checksSummary() + "; the branch is pushed", true, false
 }
 
 // blockedFor maps a sandbox stop reason to a blocked reason.
@@ -251,6 +387,8 @@ func blockedFor(reason string) string {
 		return vaultfs.BlockedTime
 	case sandbox.ReasonTurns:
 		return vaultfs.BlockedTurns
+	case sandbox.ReasonStopped:
+		return vaultfs.BlockedStopped
 	}
 	return vaultfs.BlockedError
 }

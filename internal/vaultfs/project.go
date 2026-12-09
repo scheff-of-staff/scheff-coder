@@ -59,31 +59,48 @@ const (
 	BlockedUnsafe  = "unsafe"
 	BlockedNothing = "nothing"
 	BlockedError   = "error"
-	BlockedTurns   = "turns" // the engine's turn cap, the second guard against loops
+	BlockedTurns   = "turns"   // the engine's turn cap, the second guard against loops
+	BlockedStopped = "stopped" // the operator stopped the run
+	BlockedAuto    = "auto"    // the run said continue, but the automatic runs are used up or it made no progress
 )
 
-// ValidBlockedReason reports whether r is one of the seven reasons.
+// ValidBlockedReason reports whether r is one of the reasons. C1's
+// "nothing" stays valid for old records; the loop no longer sets it.
 func ValidBlockedReason(r string) bool {
 	switch r {
-	case BlockedBudget, BlockedTime, BlockedTests, BlockedUnsafe, BlockedNothing, BlockedError, BlockedTurns:
+	case BlockedBudget, BlockedTime, BlockedTests, BlockedUnsafe, BlockedNothing, BlockedError, BlockedTurns, BlockedStopped, BlockedAuto:
 		return true
 	}
 	return false
 }
 
-// edges lists, per state, the states a project may move to. Blocked and
-// failed projects can be approved again (a retry) or closed.
+// edges lists, per state, the states a project may move to. A task is a
+// thread of runs: review, awaiting-input, blocked and failed are the
+// operator's turn, and a reply queues the next run (back to approved) or
+// Close ends it (done). A run that ends `continue` goes from pushing
+// straight back to approved. A thread whose budget is spent stops in
+// approved, before a key is made.
 var edges = map[string][]string{
-	StatusProposed:  {StatusApproved},
-	StatusApproved:  {StatusPreparing, StatusFailed},
+	StatusProposed:  {StatusApproved, StatusDone},
+	StatusApproved:  {StatusPreparing, StatusBlocked, StatusFailed},
 	StatusPreparing: {StatusWorking, StatusFailed},
-	StatusWorking:   {StatusAwaiting, StatusPushing, StatusBlocked, StatusFailed},
-	StatusAwaiting:  {StatusWorking, StatusFailed},
-	StatusPushing:   {StatusReview, StatusBlocked, StatusFailed},
-	StatusReview:    {StatusDone},
+	StatusWorking:   {StatusAwaiting, StatusPushing, StatusReview, StatusBlocked, StatusFailed},
+	StatusPushing:   {StatusReview, StatusAwaiting, StatusApproved, StatusBlocked, StatusFailed},
+	StatusAwaiting:  {StatusApproved, StatusDone},
+	StatusReview:    {StatusApproved, StatusDone},
 	StatusBlocked:   {StatusApproved, StatusDone},
 	StatusFailed:    {StatusApproved, StatusDone},
 	StatusDone:      {},
+}
+
+// YourTurn reports whether a state waits on the operator: a reply or
+// Close moves it on.
+func YourTurn(s string) bool {
+	switch s {
+	case StatusReview, StatusAwaiting, StatusBlocked, StatusFailed:
+		return true
+	}
+	return false
 }
 
 // Known reports whether s is a coding state.
@@ -161,10 +178,16 @@ type Project struct {
 	Base         string
 	Branch       string
 	Model        string
-	BudgetUSD    float64
-	SpendUSD     float64
+	BudgetUSD    float64 // each run's
+	SpendUSD     float64 // the thread's so far
 	TimeLimitMin int
 	Request      string // the ## Request body: the operator's prompt
+	// The thread: its budget (0 on a C1 project: the runner's default
+	// applies), the runs so far, and the automatic runs since the
+	// operator last wrote.
+	ThreadBudgetUSD float64
+	Runs            int
+	AutoRuns        int
 }
 
 // ListCoding returns the slugs of every coding project, sorted.
@@ -242,6 +265,9 @@ func (v *Vault) Load(slug string) (*Project, error) {
 	p.BudgetUSD, _ = strconv.ParseFloat(kv["budget_usd"], 64)
 	p.SpendUSD, _ = strconv.ParseFloat(kv["spend_usd"], 64)
 	p.TimeLimitMin, _ = strconv.Atoi(kv["time_limit_min"])
+	p.ThreadBudgetUSD, _ = strconv.ParseFloat(kv["thread_budget_usd"], 64)
+	p.Runs, _ = strconv.Atoi(kv["runs"])
+	p.AutoRuns, _ = strconv.Atoi(kv["auto_runs"])
 	p.Title = firstH1(body)
 	if p.Title == "" {
 		p.Title = slug
@@ -261,6 +287,9 @@ type NewProject struct {
 	Source       string // "form" or "file"; goes into the Log, the prompt never does
 	BudgetUSD    float64
 	TimeLimitMin int
+	// ThreadBudgetUSD is written when set; without it the runner's
+	// default applies.
+	ThreadBudgetUSD float64
 }
 
 // Create writes a new project file in `proposed`. It refuses an
@@ -284,7 +313,7 @@ func (v *Vault) Create(slug string, np NewProject) error {
 	if source == "" {
 		source = "file"
 	}
-	fm := strings.Join([]string{
+	lines := []string{
 		"type: project",
 		"kind: " + Kind,
 		"coding_status: " + StatusProposed,
@@ -293,13 +322,19 @@ func (v *Vault) Create(slug string, np NewProject) error {
 		"repo: " + scalar(np.Repo),
 		"base: " + scalar(np.Base),
 		"budget_usd: " + strconv.FormatFloat(np.BudgetUSD, 'f', -1, 64),
+	}
+	if np.ThreadBudgetUSD > 0 {
+		lines = append(lines, "thread_budget_usd: "+strconv.FormatFloat(np.ThreadBudgetUSD, 'f', -1, 64))
+	}
+	lines = append(lines,
 		"spend_usd: 0",
-		"time_limit_min: " + strconv.Itoa(np.TimeLimitMin),
-		"model: " + scalar(np.Model),
+		"time_limit_min: "+strconv.Itoa(np.TimeLimitMin),
+		"model: "+scalar(np.Model),
 		"tags:",
 		"  - project",
 		"  - coding",
-	}, "\n")
+	)
+	fm := strings.Join(lines, "\n")
 	body := "# " + oneLine(np.Title) + "\n\n## Request\n\n" + strings.TrimSpace(np.Request) + "\n\n## Log\n\n- " + LogLine(now, StatusProposed+" · "+source) + "\n"
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
@@ -412,6 +447,33 @@ func (v *Vault) WriteCodingFile(slug, rel, content string) (string, error) {
 	}
 	relOut, _ := filepath.Rel(v.Root, clean)
 	return filepath.ToSlash(relOut), nil
+}
+
+// AppendCodingFile adds text to the end of rel under the project's coding
+// subtree, creating it with header first when it doesn't exist. It holds
+// the project's lock, so the runner and the API never interleave.
+func (v *Vault) AppendCodingFile(slug, rel, header, text string) error {
+	path, err := v.codingPath(slug, rel)
+	if err != nil {
+		return err
+	}
+	m := v.lock(slug)
+	m.Lock()
+	defer m.Unlock()
+	if fi, err := os.Lstat(path); err == nil && !fi.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", rel)
+	}
+	old, err := os.ReadFile(path)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		old = []byte(header)
+	case err != nil:
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return atomicWrite(path, string(old)+text)
 }
 
 // ReadCodingFile reads a regular file under the project's coding subtree.

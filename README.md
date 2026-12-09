@@ -9,12 +9,14 @@ and never touches `main`.
 
 Design: [scheff-of-staff/docs/coding-agent.md](https://github.com/scheff-of-staff/scheff-of-staff/blob/main/docs/coding-agent.md).
 
-**Status: phase C1 (service and sandbox) in progress.** What exists:
-the coding project in the vault with its states, the repository
-allowlist and limits, the propose/approve API, the sandbox (below) and
-the run step: a LiteLLM key per run, the call to the sandbox, the bundle
-check, the push and the draft pull request through a GitHub App; and the
-egress proxy (below). The hub's `coding` compose profile wires the three
+**Status: C1 (service and sandbox) built; C3a (the loop) in progress.**
+What exists: the coding project in the vault with its states, the
+repository allowlist and limits, the propose/approve API, the sandbox
+(below) and the run step: a LiteLLM key per run, the call to the
+sandbox, the bundle check, the push and the draft pull request through a
+GitHub App; the egress proxy (below); and the loop: a task is a thread
+of runs on one branch, each ending in a question, a result or more to
+do. Replying through the API comes next. The hub's `coding` compose profile wires the three
 containers together. Until the gateway, the sandbox and the GitHub App
 are configured the service takes proposals and approvals, runs nothing,
 and says so in its log and on `/healthz`.
@@ -29,15 +31,19 @@ and says so in its log and on `/healthz`.
 | State | Meaning |
 |---|---|
 | `proposed` | written (form or file), not approved; nothing runs |
-| `approved` | queued; starts when a slot is free |
+| `approved` | queued: a thread's first run, the run after a reply, or an automatic continuation; starts when a slot is free |
 | `preparing` | key minted, sandbox cloning |
 | `working` | the engine is editing and running the repository's checks |
-| `awaiting-input` | the engine asked a question (C3); the slot is released, the workspace kept |
-| `pushing` | bundle received and checked; pushing `coder/<slug>` and opening the draft PR |
-| `review` | the draft pull request is open; the operator's turn |
-| `blocked` | stopped: `blocked_reason` is `budget`, `time`, `turns`, `tests`, `unsafe`, `nothing` or `error`; the branch is pushed if there were commits (never for `unsafe`) |
+| `pushing` | bundle received and checked; pushing `coder/<slug>`, opening the draft PR or commenting on it |
+| `awaiting-input` | the run ended `Outcome: question`; its work is pushed; nothing is held in the sandbox |
+| `review` | the run ended `done`: the answer, and the draft PR when there are commits |
+| `blocked` | stopped: `blocked_reason` is `budget`, `time`, `turns`, `tests`, `unsafe`, `stopped`, `auto` or `error`; the branch is pushed if there were commits (never for `unsafe`) |
 | `failed` | the service itself failed; the reason is in the Log |
-| `done` | closed by the operator (C3: when the PR is merged or closed) |
+| `done` | closed by the operator |
+
+`review`, `awaiting-input`, `blocked` and `failed` are **the operator's
+turn**: a reply queues the next run of the thread (back to `approved`),
+and closing it ends the thread (`done`).
 
 Every change of state is one `## Log` bullet: time, state, counts, spend,
 the pull request link. Never a diff, never the prompt, never model output.
@@ -62,15 +68,46 @@ with the output of the failed ones, and the engine's closing message,
 marked as model output. The pull request's description is that closing
 message plus a fixed footer naming the run; it, too, is model output.
 
+**A thread.** A task is a conversation: the brief, then runs and the
+operator's replies, all on `coder/<slug>`. The first run starts from the
+base; a later one starts from the branch as pushed (the earlier runs'
+commits and any the operator added) and is sent the thread so far. The
+engine ends every answer with an outcome line (house rules c3.0):
+`Outcome: done`, `Outcome: question` or `Outcome: continue`; an answer
+without one counts as `done`, so a malformed ending comes back to the
+operator. The answer, without that line, goes into
+`04_Projects/<slug>/coding/thread.md` (the brief first, then each run's
+answer and each reply; a line in an answer that would read as an entry
+heading is escaped, so an answer cannot forge the operator's message).
+One draft pull request carries the thread: the first run that ends
+`done` with its checks passing opens it, and every later run that pushes
+comments its answer on it. Pushes are fast-forward only; if the operator
+pushed to the branch while a run worked, the run's commits are not
+pushed and the project is `failed` with that reason.
+
+**Money and automatic runs.** A thread has a budget
+(`thread_budget_usd`, default `default_thread_budget_usd`), and each run
+a slice of it (`budget_usd`). A run's key gets the smaller of its slice
+and what the thread has left, so the gateway holds the thread's total;
+`spend_usd` is the thread's spend so far. A thread with less than $0.10
+left stops before a key is made (`blocked: budget`). A run that ends
+`continue` starts the next one at once, without the operator, while the
+run committed something, the thread has money left, and fewer than
+`max_auto_runs` automatic runs have followed the operator's last word;
+otherwise it is `blocked: auto` (or `budget`).
+
 What ends a run and where the project lands:
 
 | Outcome | State |
 |---|---|
-| the engine finished, the checks passed | `review`: pushed, draft PR open |
-| the engine finished, a check failed | `blocked: tests`: pushed, no PR |
-| the budget or the time ran out, or the engine hit its turn cap | `blocked: budget` / `time` / `turns`: pushed when there were commits, no PR |
+| `question` | `awaiting-input`: pushed when there were commits |
+| `continue`, with commits, money and automatic runs left | `approved`: pushed, and the next run starts |
+| `continue` otherwise | `blocked: auto` or `budget`: pushed when there were commits |
+| `done` (or no outcome line), the checks passed | `review`: pushed, draft PR open (or commented on) |
+| `done`, no commits | `review`: the answer is in the thread; nothing pushed |
+| `done`, a check failed | `blocked: tests`: pushed, no new PR |
+| the budget or the time ran out, the engine hit its turn cap, or the run was stopped | `blocked: budget` / `time` / `turns` / `stopped`: pushed when there were commits |
 | a commit touches a deny path or the diff is too large | `blocked: unsafe`: nothing pushed |
-| no commits | `blocked: nothing` |
 | the gateway, the sandbox or GitHub failed on the service's side | `failed`, with the step in the Log; a branch already pushed stays |
 
 A run interrupted by a service restart is marked `failed` when the
@@ -90,9 +127,10 @@ status: active
 created: 2026-12-07T09:00:00Z
 repo: scheff-of-staff/scheff-reader   # must be in the allowlist
 base: main
-budget_usd: 5
-spend_usd: 0
-time_limit_min: 60
+budget_usd: 5                         # each run's slice
+thread_budget_usd: 20                 # the whole thread; optional
+spend_usd: 0                          # the thread's so far
+time_limit_min: 60                    # each run
 model: coding-best                    # a LiteLLM alias
 tags:
   - project
@@ -114,7 +152,11 @@ reading "## Log" ends it)
 A file dropped in `04_Projects/` with these fields is picked up like one
 created through `POST /propose`. The service adds `approved_at`,
 `branch`, `started`, `finished`, `run_id`, `commits`, `files_changed`,
-`pr_url`, `pr_number` and, on a stop, `blocked_reason`. It writes
+`pr_url`, `pr_number` and, on a stop, `blocked_reason`; for the thread,
+`runs`, `outcome` (the last run's), `auto_runs` (automatic runs since the
+operator last wrote), `head` (the branch as last pushed) and
+`your_turn_since`. Under `04_Projects/<slug>/coding/` it keeps
+`summary.md` (the last run's record) and `thread.md`. It writes
 nothing outside the project's front matter, its `## Log` and
 `04_Projects/<slug>/coding/`; its code refuses any other path.
 
@@ -150,6 +192,8 @@ service cannot widen its own allowlist:
 | `model` | `coding-best` | the LiteLLM alias the engine uses |
 | `default_budget_usd`, `budget_ceiling_usd` | 5, 10 | a run's budget when the task names none, and the most a task may ask for |
 | `default_time_limit_min`, `max_time_limit_min` | 60, 120 | the same for the time limit |
+| `default_thread_budget_usd`, `thread_budget_ceiling_usd` | 20, 50 | a thread's budget when the task names none, and the most it may have (at least one run's; the ceiling at most 500) |
+| `max_auto_runs` | 3 | runs that start without the operator after a run ends `continue`, before the thread comes back (1 to 10) |
 | `max_runs` | 1 | runs at once (1 to 4) |
 | `max_turns` | 200 | the engine's turn cap |
 | `max_files_changed` | 200 | a larger diff is `blocked: unsafe` |

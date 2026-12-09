@@ -77,6 +77,8 @@ type hub struct {
 	tokens int
 	prs    []map[string]any
 	failPR bool
+	// comments are the bodies posted on pull request 7.
+	comments []string
 }
 
 var appKey = sync.OnceValue(func() *rsa.PrivateKey {
@@ -118,12 +120,29 @@ func newHub(t *testing.T) *hub {
 			h.prs = append(h.prs, body)
 			w.WriteHeader(201)
 			_ = json.NewEncoder(w).Encode(map[string]any{"number": 7, "html_url": "https://github.test/scheff-of-staff/scheff-reader/pull/7"})
+		case r.Method == "POST" && r.URL.Path == "/repos/scheff-of-staff/scheff-reader/issues/7/comments":
+			if r.Header.Get("Authorization") != "Bearer ghs_fake_installation_token" {
+				w.WriteHeader(401)
+				return
+			}
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			text, _ := body["body"].(string)
+			h.comments = append(h.comments, text)
+			w.WriteHeader(201)
+			_, _ = io.WriteString(w, `{"id":1}`)
 		default:
 			w.WriteHeader(404)
 		}
 	}))
 	t.Cleanup(h.srv.Close)
 	return h
+}
+
+func (h *hub) commentsPosted() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]string(nil), h.comments...)
 }
 
 func (h *hub) snapshot() (tokens int, prs []map[string]any) {
