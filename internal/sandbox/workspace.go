@@ -21,7 +21,9 @@ type Workspace struct {
 	Git  string // the git executable; default "git"
 }
 
-// Prepared describes a fresh clone.
+// Prepared describes a fresh clone. BaseSHA is the commit the run starts
+// from: the base branch's tip for a thread's first run, the thread's
+// branch's tip for a later one.
 type Prepared struct {
 	RepoDir string `json:"-"`
 	HomeDir string `json:"-"`
@@ -69,8 +71,27 @@ func (w Workspace) BundlePath(slug string) string { return filepath.Join(w.Root,
 
 // Prepare empties the run's folder, clones base from cloneURL, moves to
 // the run's branch and removes the remote: from here on nothing in the
-// clone knows where it came from.
+// clone knows where it came from. It is a thread's first run.
 func (w Workspace) Prepare(ctx context.Context, slug, cloneURL, base, branch string, env []string) (Prepared, error) {
+	return w.clone(ctx, slug, cloneURL, base, branch, env)
+}
+
+// Continue is Prepare for a later run of a thread: it clones the thread's
+// own branch as pushed (the earlier runs' commits and any the operator
+// added) and stays on it. The run starts at the branch's tip, so its
+// bundle holds only its own commits. A branch that isn't the agent's, or
+// that the remote doesn't have, is an error: the service only continues a
+// thread it has pushed.
+func (w Workspace) Continue(ctx context.Context, slug, cloneURL, branch string, env []string) (Prepared, error) {
+	if !strings.HasPrefix(branch, "coder/") {
+		return Prepared{}, errors.New("continue: only the agent's own branch is continued")
+	}
+	return w.clone(ctx, slug, cloneURL, branch, "", env)
+}
+
+// clone empties the run's folder and clones one branch, from; newBranch,
+// when set, is created from it and checked out.
+func (w Workspace) clone(ctx context.Context, slug, cloneURL, from, newBranch string, env []string) (Prepared, error) {
 	if !slugRe.MatchString(slug) {
 		return Prepared{}, errors.New("prepare: not a slug")
 	}
@@ -84,14 +105,14 @@ func (w Workspace) Prepare(ctx context.Context, slug, cloneURL, base, branch str
 	if err := os.MkdirAll(TmpDir(home), 0o700); err != nil {
 		return Prepared{}, fmt.Errorf("prepare: %w", err)
 	}
-	if _, err := w.run(ctx, dir, env, "clone", "--quiet", "--branch", base, "--single-branch", "--", cloneURL, "repo"); err != nil {
+	if _, err := w.run(ctx, dir, env, "clone", "--quiet", "--branch", from, "--single-branch", "--", cloneURL, "repo"); err != nil {
 		return Prepared{}, err
 	}
-	for _, args := range [][]string{
-		{"checkout", "-q", "-b", branch},
-		{"remote", "remove", "origin"},
-		{"config", "commit.gpgsign", "false"},
-	} {
+	steps := [][]string{{"remote", "remove", "origin"}, {"config", "commit.gpgsign", "false"}}
+	if newBranch != "" {
+		steps = append([][]string{{"checkout", "-q", "-b", newBranch}}, steps...)
+	}
+	for _, args := range steps {
 		if _, err := w.run(ctx, repo, env, args...); err != nil {
 			return Prepared{}, err
 		}

@@ -325,10 +325,17 @@ func (m *Manager) run(ctx context.Context, r *Run) {
 	defer r.cancel()
 	slug := r.spec.Slug
 	log := m.log().With("slug", slug, "repo", r.spec.Repo)
-	log.Info("sandbox.start", "base", r.spec.Base, "model", r.spec.Model, "time_limit_min", r.spec.TimeLimitMin, "max_turns", r.spec.MaxTurns)
+	log.Info("sandbox.start", "base", r.spec.Base, "continue", r.spec.Continue, "thread_bytes", len(r.spec.Thread), "model", r.spec.Model,
+		"time_limit_min", r.spec.TimeLimitMin, "max_turns", r.spec.MaxTurns)
 	home := m.Work.HomeDir(slug)
 	gitEnv := GitEnv(m.Engine, home)
-	prep, err := m.Work.Prepare(ctx, slug, m.Engine.CloneURL(r.spec.Repo), r.spec.Base, r.spec.Branch, gitEnv)
+	var prep Prepared
+	var err error
+	if r.spec.Continue {
+		prep, err = m.Work.Continue(ctx, slug, m.Engine.CloneURL(r.spec.Repo), r.spec.Branch, gitEnv)
+	} else {
+		prep, err = m.Work.Prepare(ctx, slug, m.Engine.CloneURL(r.spec.Repo), r.spec.Base, r.spec.Branch, gitEnv)
+	}
 	if err != nil {
 		if ctx.Err() != nil { // stopped while cloning
 			m.finish(r, ReasonStopped, "")
