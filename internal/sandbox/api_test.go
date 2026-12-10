@@ -69,9 +69,9 @@ func waitHTTP(t *testing.T, srv *httptest.Server, slug string, want func(Status)
 }
 
 func TestAPI_AuthAndHealth(t *testing.T) {
-	m := testManager(t, "claude", "file:///nowhere")
+	m := testManager(t, "claude")
 	srv := testServer(t, m)
-	for _, c := range []struct{ method, path string }{{"POST", "/run"}, {"GET", "/run/x"}, {"POST", "/run/x/stop"}, {"GET", "/run/x/bundle"}, {"DELETE", "/run/x"}} {
+	for _, c := range []struct{ method, path string }{{"POST", "/run"}, {"GET", "/run/x"}, {"POST", "/run/x/stop"}, {"GET", "/run/x/bundle"}, {"DELETE", "/run/x"}, {"PUT", "/run/x/source"}} {
 		if code, _ := call(t, srv, c.method, c.path, "", nil); code != 401 {
 			t.Errorf("%s %s without token: %d", c.method, c.path, code)
 		}
@@ -94,8 +94,9 @@ func TestAPI_AuthAndHealth(t *testing.T) {
 
 func TestAPI_RunLifecycle(t *testing.T) {
 	host, _ := sourceRepo(t)
-	m := testManager(t, fakeEngine(t, happyBody), host)
+	m := testManager(t, fakeEngine(t, happyBody))
 	srv := testServer(t, m)
+	putSource(t, m, host, "reader-undo", "main")
 	code, body := call(t, srv, "POST", "/run", "sandbox-secret", localSpec())
 	if code != 202 || !strings.Contains(string(body), `"state":"cloning"`) {
 		t.Fatalf("POST /run: %d %s", code, body)
@@ -133,7 +134,7 @@ func TestAPI_RunLifecycle(t *testing.T) {
 }
 
 func TestAPI_RejectsBadRuns(t *testing.T) {
-	m := testManager(t, "claude", "file:///nowhere")
+	m := testManager(t, "claude")
 	srv := testServer(t, m)
 	noKey := localSpec()
 	noKey.Key = ""
@@ -157,8 +158,9 @@ func TestAPI_RejectsBadRuns(t *testing.T) {
 
 func TestAPI_FullStopAndBundleWhileActive(t *testing.T) {
 	host, _ := sourceRepo(t)
-	m := testManager(t, fakeEngine(t, sleepBody), host)
+	m := testManager(t, fakeEngine(t, sleepBody))
 	srv := testServer(t, m)
+	putSource(t, m, host, "reader-undo", "main")
 	if code, _ := call(t, srv, "POST", "/run", "sandbox-secret", localSpec()); code != 202 {
 		t.Fatalf("start: %d", code)
 	}

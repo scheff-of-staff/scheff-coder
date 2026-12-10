@@ -71,12 +71,16 @@ func (g *gateway) snapshot() (generated []map[string]any, deleted []string) {
 }
 
 // hub stands in for GitHub's API: installation tokens and pull requests.
+// tokens counts the tokens that can write (a push's); reads the read-only
+// ones the service clones with, and readPerms what each asked for.
 type hub struct {
-	mu     sync.Mutex
-	srv    *httptest.Server
-	tokens int
-	prs    []map[string]any
-	failPR bool
+	mu        sync.Mutex
+	srv       *httptest.Server
+	tokens    int
+	reads     int
+	readPerms []map[string]any
+	prs       []map[string]any
+	failPR    bool
 	// comments are the bodies posted on pull request 7.
 	comments []string
 }
@@ -102,7 +106,16 @@ func newHub(t *testing.T) *hub {
 				w.WriteHeader(401)
 				return
 			}
-			h.tokens++
+			var body struct {
+				Permissions map[string]any `json:"permissions"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body.Permissions["contents"] == "write" {
+				h.tokens++
+			} else {
+				h.reads++
+				h.readPerms = append(h.readPerms, body.Permissions)
+			}
 			w.WriteHeader(201)
 			_ = json.NewEncoder(w).Encode(map[string]any{"token": "ghs_fake_installation_token", "expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339)})
 		case r.Method == "POST" && r.URL.Path == "/repos/scheff-of-staff/scheff-reader/pulls":
@@ -143,6 +156,12 @@ func (h *hub) commentsPosted() []string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return append([]string(nil), h.comments...)
+}
+
+func (h *hub) readSnapshot() (reads int, perms []map[string]any) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.reads, append([]map[string]any(nil), h.readPerms...)
 }
 
 func (h *hub) snapshot() (tokens int, prs []map[string]any) {

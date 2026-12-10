@@ -1,7 +1,8 @@
-// Package runner works one run of an approved coding project's thread: a
-// gateway key with the run's budget (never more than the thread has
-// left), the run on the sandbox (from the base, or from the thread's
-// pushed branch), the bundle fetched and checked, the branch pushed, the
+// Package runner works one run of an approved coding project's thread:
+// the source fetched with a read-only token and handed to the sandbox as a
+// bundle (the base, or the thread's pushed branch), a gateway key with the
+// run's budget (never more than the thread has left), the run on the
+// sandbox, the bundle fetched and checked, the branch pushed, the
 // draft pull request opened or commented on, the answer added to the
 // thread, and the next state: the operator's turn (review,
 // awaiting-input, blocked), approved again for an automatic run, or
@@ -134,15 +135,20 @@ func (r *Runner) Run(ctx context.Context, slug string) error {
 	keyBudget := min(x.budget, remaining)
 	threadText := r.threadForPrompt(slug, log)
 
-	// 1. Preparing: the key.
+	// 1. Preparing: the source, then the key. The source first, so a
+	// repository that can't be fetched costs no key.
 	if err := r.transition(x, vaultfs.StatusPreparing, map[string]string{"started": ts(x.started), "branch": x.branch, "run_id": x.runID,
 		"budget_usd": usd(x.budget), "thread_budget_usd": usd(x.threadBudget), "time_limit_min": strconv.Itoa(x.timeLimit),
 		"runs": strconv.Itoa(x.runNo)}, runLabel(x)); err != nil {
 		return err
 	}
+	if err := r.source(ctx, x, log); err != nil {
+		return r.fail(x, log, err.Error())
+	}
 	key, err := r.LiteLLM.Generate(ctx, litellm.KeySpec{Alias: "coder-" + slug + "-" + x.runID, BudgetUSD: keyBudget,
 		Duration: strconv.Itoa(x.timeLimit+keyLifeMarginMin) + "m", Models: []string{x.model}, Metadata: map[string]string{"slug": slug, "purpose": "scheff-coder"}})
 	if err != nil {
+		r.dropSource(ctx, slug, log)
 		return r.fail(x, log, "gateway key: "+err.Error())
 	}
 	defer r.deleteKey(key.Key, log)
@@ -152,15 +158,8 @@ func (r *Runner) Run(ctx context.Context, slug string) error {
 	spec := sandbox.RunSpec{Slug: slug, Repo: x.repo, Base: x.base, Branch: x.branch, Title: x.title, Prompt: x.prompt, Check: x.check, Allow: x.allow,
 		Key: key.Key, Model: x.model, MaxTurns: r.Config.MaxTurns, TimeLimitMin: x.timeLimit, BudgetUSD: keyBudget,
 		Continue: x.continued, Thread: threadText}
-	_, err = r.Sandbox.Start(ctx, spec)
-	if errors.Is(err, sandboxclient.ErrExists) {
-		// A run left behind by an earlier service: discard it and start over.
-		log.Warn("coder.sandbox_stale_run")
-		if derr := r.Sandbox.Delete(ctx, slug); derr == nil {
-			_, err = r.Sandbox.Start(ctx, spec)
-		}
-	}
-	if err != nil {
+	if _, err := r.Sandbox.Start(ctx, spec); err != nil {
+		r.dropSource(ctx, slug, log)
 		return r.fail(x, log, "sandbox: "+err.Error())
 	}
 	if err := r.transition(x, vaultfs.StatusWorking, nil, "sandbox run started"); err != nil {
@@ -197,8 +196,12 @@ func (r *Runner) Run(ctx context.Context, slug string) error {
 			return r.fail(x, log, "bundle download: "+err.Error())
 		}
 		defer os.Remove(dst)
+		rtok, err := r.GitHub.ReadToken(ctx, x.repo)
+		if err != nil {
+			return r.fail(x, log, "github read token: "+err.Error())
+		}
 		applied, err := bundle.Apply(ctx, bundle.Opts{Dir: filepath.Join(r.Work, slug+"-"+x.runID), CloneURL: r.cloneURL(x.repo),
-			Base: x.base, Branch: x.branch, Bundle: dst, Env: r.GitEnv, Continue: x.continued})
+			Base: x.base, Branch: x.branch, Bundle: dst, Env: r.GitEnv, Continue: x.continued, AuthHeader: github.AuthHeader(rtok.Value)})
 		if err != nil {
 			if errors.Is(err, bundle.ErrBranchMoved) {
 				return r.fail(x, log, "the branch gained commits while the run worked, so its own were not pushed; reply to run again from the branch as it is")
@@ -224,7 +227,7 @@ func (r *Runner) Run(ctx context.Context, slug string) error {
 		if err != nil {
 			return r.fail(x, log, "github token: "+err.Error())
 		}
-		if err := rec.applied.Push(ctx, r.pushURL(x.repo), github.PushAuthHeader(tok.Value)); err != nil {
+		if err := rec.applied.Push(ctx, r.pushURL(x.repo), github.AuthHeader(tok.Value)); err != nil {
 			return r.fail(x, log, "push: "+err.Error())
 		}
 		rec.pushed = true
@@ -282,6 +285,50 @@ func (r *Runner) Run(ctx context.Context, slug string) error {
 		"commits", rec.commits(), "files", len(rec.files()), "spend_usd", rec.spend, "pushed", rec.pushed, "pr", rec.prNumber,
 		"elapsed_ms", rec.finished.Sub(x.started).Milliseconds())
 	return nil
+}
+
+// source fetches the branch the run starts from (the base for a thread's
+// first run, the thread's pushed branch for a later one) with a read-only
+// token and uploads it to the sandbox as a bundle. The sandbox never
+// reaches GitHub, so a private repository works and no credential enters
+// it. A run left in the sandbox by an earlier service is discarded first.
+func (r *Runner) source(ctx context.Context, x *run, log *slog.Logger) error {
+	from := x.base
+	if x.continued {
+		from = x.branch
+	}
+	tok, err := r.GitHub.ReadToken(ctx, x.repo)
+	if err != nil {
+		return fmt.Errorf("github read token: %w", err)
+	}
+	dir := filepath.Join(r.Work, x.slug+"-"+x.runID+"-source")
+	defer os.RemoveAll(dir)
+	path, err := bundle.Fetch(ctx, bundle.FetchOpts{Dir: dir, CloneURL: r.cloneURL(x.repo), Branch: from,
+		AuthHeader: github.AuthHeader(tok.Value), Env: r.GitEnv})
+	if err != nil {
+		return fmt.Errorf("fetch %s: %w", from, err)
+	}
+	err = r.Sandbox.PutSource(ctx, x.slug, path)
+	if errors.Is(err, sandboxclient.ErrExists) {
+		log.Warn("coder.sandbox_stale_run")
+		if derr := r.Sandbox.Delete(ctx, x.slug); derr == nil {
+			err = r.Sandbox.PutSource(ctx, x.slug, path)
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("sandbox: %w", err)
+	}
+	if st, err := os.Stat(path); err == nil {
+		log.Info("coder.source", "from", from, "size_bytes", st.Size())
+	}
+	return nil
+}
+
+// dropSource removes a source uploaded for a run that didn't start.
+func (r *Runner) dropSource(ctx context.Context, slug string, log *slog.Logger) {
+	if err := r.Sandbox.Delete(ctx, slug); err != nil && !errors.Is(err, sandboxclient.ErrNotFound) {
+		log.Warn("coder.source_drop", "err", err.Error())
+	}
 }
 
 // runLabel is the preparing bullet's note: which run of the thread.

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -39,7 +40,12 @@ var (
 	ErrNotFound = errors.New("no such run")
 	ErrState    = errors.New("the run's state does not allow this")
 	ErrNoBundle = errors.New("the run produced no commits")
+	ErrTooLarge = errors.New("the repository is larger than the sandbox accepts")
 )
+
+// DefaultMaxSource is the largest source bundle the sandbox takes unless
+// told otherwise.
+const DefaultMaxSource = 1 << 30
 
 // Manager holds the sandbox's runs: at most MaxRuns at once, each in its
 // own workspace folder, each finished run kept until the service deletes
@@ -50,8 +56,11 @@ type Manager struct {
 	MaxRuns      int
 	CheckTimeout time.Duration // per check command
 	Transcripts  string        // folder for the engine's full stream; empty keeps none
-	Logger       *slog.Logger
-	Now          func() time.Time
+	// MaxSourceBytes is the largest repository bundle the service may
+	// upload; DefaultMaxSource when 0.
+	MaxSourceBytes int64
+	Logger         *slog.Logger
+	Now            func() time.Time
 	// TimeUnit is the unit of a run's time limit: a minute, unless a test
 	// shortens it.
 	TimeUnit time.Duration
@@ -135,8 +144,29 @@ func (m *Manager) checkTimeout() time.Duration {
 	return 10 * time.Minute
 }
 
+func (m *Manager) maxSource() int64 {
+	if m.MaxSourceBytes > 0 {
+		return m.MaxSourceBytes
+	}
+	return DefaultMaxSource
+}
+
+// PutSource stores the repository the service fetched for slug's next
+// run. The sandbox clones only what it is handed this way: it never
+// reaches GitHub, so no credential is needed in it. Refused while a run
+// with the slug exists.
+func (m *Manager) PutSource(slug string, body io.Reader) (int64, error) {
+	m.mu.Lock()
+	_, exists := m.runs[slug]
+	m.mu.Unlock()
+	if exists {
+		return 0, ErrExists
+	}
+	return m.Work.PutSource(slug, body, m.maxSource())
+}
+
 // Start validates the spec, claims a slot and begins the run in the
-// background.
+// background. The run's source must have been uploaded (PutSource).
 func (m *Manager) Start(spec RunSpec) (Status, error) {
 	if err := spec.Validate(); err != nil {
 		return Status{}, fmt.Errorf("%w: %v", ErrInvalid, err)
@@ -155,6 +185,9 @@ func (m *Manager) Start(spec RunSpec) (Status, error) {
 	}
 	if m.activeLocked() >= maxRuns {
 		return Status{}, ErrFull
+	}
+	if _, err := os.Stat(m.Work.SourcePath(spec.Slug)); err != nil {
+		return Status{}, fmt.Errorf("%w: no source for this run: the service uploads the repository first", ErrInvalid)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &Run{spec: spec, state: StateCloning, started: m.now(), parser: NewParser(), cancel: cancel, done: make(chan struct{})}
@@ -212,13 +245,24 @@ func (m *Manager) BundlePath(slug string) (string, error) {
 	return r.bundle.Path, nil
 }
 
-// Delete forgets a finished run and wipes its folder.
+// Delete forgets a finished run and wipes its folder, and drops a source
+// uploaded for a run that never started.
 func (m *Manager) Delete(slug string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	r, ok := m.runs[slug]
 	if !ok {
-		return ErrNotFound
+		if !slugRe.MatchString(slug) {
+			return ErrNotFound
+		}
+		switch err := os.Remove(m.Work.SourcePath(slug)); {
+		case err == nil:
+			return nil
+		case os.IsNotExist(err):
+			return ErrNotFound
+		default:
+			return err
+		}
 	}
 	r.mu.Lock()
 	finished := r.state == StateFinished
@@ -329,12 +373,16 @@ func (m *Manager) run(ctx context.Context, r *Run) {
 		"time_limit_min", r.spec.TimeLimitMin, "max_turns", r.spec.MaxTurns)
 	home := m.Work.HomeDir(slug)
 	gitEnv := GitEnv(m.Engine, home)
+	source := m.Work.SourcePath(slug)
 	var prep Prepared
 	var err error
 	if r.spec.Continue {
-		prep, err = m.Work.Continue(ctx, slug, m.Engine.CloneURL(r.spec.Repo), r.spec.Branch, gitEnv)
+		prep, err = m.Work.Continue(ctx, slug, source, r.spec.Branch, gitEnv)
 	} else {
-		prep, err = m.Work.Prepare(ctx, slug, m.Engine.CloneURL(r.spec.Repo), r.spec.Base, r.spec.Branch, gitEnv)
+		prep, err = m.Work.Prepare(ctx, slug, source, r.spec.Base, r.spec.Branch, gitEnv)
+	}
+	if rerr := os.Remove(source); rerr != nil && !os.IsNotExist(rerr) {
+		log.Warn("sandbox.source_remove", "err", rerr.Error())
 	}
 	if err != nil {
 		if ctx.Err() != nil { // stopped while cloning

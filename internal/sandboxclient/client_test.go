@@ -13,23 +13,26 @@ import (
 	"github.com/scheff-of-staff/scheff-coder/internal/sandbox/sandboxtest"
 )
 
-func server(t *testing.T, body string) (*httptest.Server, *sandbox.Manager) {
+func server(t *testing.T, body string) (*httptest.Server, *sandbox.Manager, *sandboxtest.Fixture) {
 	t.Helper()
 	f := sandboxtest.NewFixture(t)
 	m := sandboxtest.NewManager(t, f, sandboxtest.FakeEngine(t, body))
 	s := &sandbox.Server{Manager: m, Token: "sandbox-secret", Version: "test", EngineVersion: "fake", Logger: m.Logger}
 	srv := httptest.NewServer(s.Handler())
 	t.Cleanup(srv.Close)
-	return srv, m
+	return srv, m, f
 }
 
 func TestClient_Lifecycle(t *testing.T) {
-	srv, m := server(t, sandboxtest.HappyBody)
+	srv, m, f := server(t, sandboxtest.HappyBody)
 	c := &Client{BaseURL: srv.URL, Token: "sandbox-secret"}
 	ctx := context.Background()
 	h, err := c.Health(ctx)
 	if err != nil || h.EngineVersion != "fake" || h.MaxRuns != 1 || h.Running != 0 {
 		t.Fatalf("health = %+v %v", h, err)
+	}
+	if err := c.PutSource(ctx, "reader-undo", f.Source(t, "main")); err != nil {
+		t.Fatal(err)
 	}
 	st, err := c.Start(ctx, sandboxtest.Spec("reader-undo", "sk-run"))
 	if err != nil || st.State != sandbox.StateCloning || st.Slug != "reader-undo" {
@@ -37,6 +40,9 @@ func TestClient_Lifecycle(t *testing.T) {
 	}
 	if _, err := c.Start(ctx, sandboxtest.Spec("reader-undo", "sk-run")); !errors.Is(err, ErrExists) {
 		t.Errorf("second start = %v", err)
+	}
+	if err := c.PutSource(ctx, "reader-undo", f.Source(t, "main")); !errors.Is(err, ErrExists) {
+		t.Errorf("source while the run exists = %v", err)
 	}
 	deadline := time.Now().Add(20 * time.Second)
 	for st.State != sandbox.StateFinished && time.Now().Before(deadline) {
@@ -75,9 +81,12 @@ func TestClient_Lifecycle(t *testing.T) {
 }
 
 func TestClient_StopFullAndNoBundle(t *testing.T) {
-	srv, _ := server(t, sandboxtest.SleepBody)
+	srv, _, f := server(t, sandboxtest.SleepBody)
 	c := &Client{BaseURL: srv.URL, Token: "sandbox-secret"}
 	ctx := context.Background()
+	if err := c.PutSource(ctx, "reader-undo", f.Source(t, "main")); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := c.Start(ctx, sandboxtest.Spec("reader-undo", "sk-run")); err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +117,7 @@ func TestClient_StopFullAndNoBundle(t *testing.T) {
 }
 
 func TestClient_AuthAndBadSpec(t *testing.T) {
-	srv, _ := server(t, sandboxtest.HappyBody)
+	srv, _, _ := server(t, sandboxtest.HappyBody)
 	ctx := context.Background()
 	wrong := &Client{BaseURL: srv.URL, Token: "nope"}
 	if _, err := wrong.Status(ctx, "x"); !errors.Is(err, ErrUnauthorized) {
@@ -122,5 +131,29 @@ func TestClient_AuthAndBadSpec(t *testing.T) {
 	down := &Client{BaseURL: "http://127.0.0.1:1", Token: "x"}
 	if _, err := down.Health(ctx); err == nil {
 		t.Error("an unreachable sandbox was healthy")
+	}
+}
+
+func TestClient_PutSourceRefusals(t *testing.T) {
+	srv, m, f := server(t, sandboxtest.HappyBody)
+	c := &Client{BaseURL: srv.URL, Token: "sandbox-secret"}
+	ctx := context.Background()
+	if err := c.PutSource(ctx, "reader-undo", filepath.Join(t.TempDir(), "none.bundle")); err == nil {
+		t.Error("a missing file was uploaded")
+	}
+	junk := filepath.Join(t.TempDir(), "junk")
+	if err := os.WriteFile(junk, []byte("not a bundle"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.PutSource(ctx, "reader-undo", junk); !errors.Is(err, ErrInvalid) {
+		t.Errorf("not a bundle = %v", err)
+	}
+	m.MaxSourceBytes = 64
+	if err := c.PutSource(ctx, "reader-undo", f.Source(t, "main")); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("too large = %v", err)
+	}
+	wrong := &Client{BaseURL: srv.URL, Token: "nope"}
+	if err := wrong.PutSource(ctx, "reader-undo", f.Source(t, "main")); !errors.Is(err, ErrUnauthorized) {
+		t.Errorf("wrong token = %v", err)
 	}
 }

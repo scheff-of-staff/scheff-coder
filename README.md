@@ -53,15 +53,19 @@ the pull request link. Never a diff, never the prompt, never model output.
 The coarse `status` every other Scheff tool reads is derived: `blocked`
 and `failed` are `paused`, `done` is `done`, everything else `active`.
 
-**One run.** The service mints a LiteLLM virtual key with the
+**One run.** The service fetches the branch the run starts from with a
+read-only GitHub App installation token (one repository, an hour) and
+uploads it to the sandbox as a git bundle: the sandbox never reaches
+GitHub, so a private repository works and no GitHub credential enters
+the sandbox. It mints a LiteLLM virtual key with the
 project's budget (`max_budget`; it expires 15 minutes after the time
-limit and is deleted when the run ends), starts the run on the sandbox,
-which clones the public repository through the egress proxy, removes
-the remote and runs the engine headless with a tool allowlist; the
-sandbox hands back a git bundle, the service applies it onto a fresh
-clone of the base branch and checks it (every commit descends from the
-base, no deny path, not too many files), pushes `coder/<slug>` with a
-GitHub App installation token and opens a draft pull request. The spend
+limit and is deleted when the run ends) and starts the run on the
+sandbox, which clones the bundle, removes the remote and runs the engine
+headless with a tool allowlist; the sandbox hands back a git bundle, the
+service applies it onto a fresh clone of the base branch (read-only
+token again) and checks it (every commit descends from the base, no deny
+path, not too many files), pushes `coder/<slug>` with an installation
+token that can write and opens a draft pull request. The spend
 comes from the gateway (`/key/info`), read until the figure has held
 still for 15 seconds (the gateway writes spend in batches; at most a
 minute), or the engine's own estimate when the gateway has none. Each run writes
@@ -178,7 +182,7 @@ Environment (see [config.example.env](config.example.env)):
 | `CODER_SANDBOX_URL`, `CODER_SANDBOX_TOKEN` | `http://scheff-coder-sandbox:8081`, | the sandbox and its `X-Sandbox-Token` |
 | `CODER_GITHUB_APP_ID`, `CODER_GITHUB_INSTALLATION_ID` | | the GitHub App (Contents and Pull requests read/write, Metadata read) and its installation on the repositories |
 | `CODER_GITHUB_APP_KEY` or `CODER_GITHUB_APP_KEY_FILE` | | the App's private key, PEM (newlines may be `\n`) or base64, or a file holding it |
-| `CODER_GITHUB_API`, `CODER_GIT_HOST` | `https://api.github.com`, `https://github.com` | where to talk to GitHub; the service clones the base and pushes through `CODER_GIT_HOST` |
+| `CODER_GITHUB_API`, `CODER_GIT_HOST` | `https://api.github.com`, `https://github.com` | where to talk to GitHub; the service fetches every clone (the sandbox's source, the clone it applies the bundle to) and pushes through `CODER_GIT_HOST` |
 | `CODER_WORK` | `/tmp/scheff-coder` | where bundles are applied before the push; emptied after every run |
 
 The run step is on only when the gateway key, the sandbox token and the
@@ -229,12 +233,14 @@ and never one of the agent's own (`coder/…`).
 
 `scheff-coder-sandbox` is the second container: the only place
 model-written code runs. It sits on the internal network, holds nothing
-but the run's budget-capped key, and cannot push.
+but the run's budget-capped key, never reaches GitHub and cannot push.
 
-**One run.** `POST /run` brings the task. The sandbox empties the run's
-folder, clones the base branch (through the egress proxy), moves to
-`coder/<slug>` and drops the remote, so nothing in the clone knows where
-it came from. It runs the engine headless in its bare mode (no hooks, no
+**One run.** `PUT /run/{slug}/source` brings the repository: a git
+bundle of the branch the run starts from, which the service fetched.
+`POST /run` brings the task; a run without a source is refused. The
+sandbox empties the run's folder, clones the bundle, deletes it, moves
+to `coder/<slug>` and drops the remote, so nothing in the clone knows
+where it came from. It runs the engine headless in its bare mode (no hooks, no
 settings, no plugins, credentials from the environment only) with a
 tool allowlist: `Edit`, `Read`, the repository's check commands and its
 `allow` list, `mkdir`, and `git add|commit|status|diff|log|show|rm|mv`;
@@ -251,7 +257,8 @@ more: the sandbox's word on whether the branch passes. The service
 fetches the bundle and deletes the run, which wipes the folder.
 
 **A later run of a thread** (`"continue": true`) clones `coder/<slug>`
-as pushed, instead of creating it from the base, and starts at its tip:
+as pushed (the service's bundle holds that branch), instead of creating
+it from the base, and starts at its tip:
 it sees the earlier runs' commits and any the operator added, and its
 bundle holds only its own. The service sends the thread so far
 (`"thread"`, at most 32 KB: the operator's messages and the agent's
@@ -272,11 +279,12 @@ it, the commits made so far are bundled.
 
 | Route | Does |
 |---|---|
-| `POST /run` `{"slug","repo","base","branch","title","prompt","check":[…],"allow"?:[…],"key","model","max_turns","time_limit_min","budget_usd","continue"?,"thread"?}` | starts a run: `202` with its status, `400` on a bad spec, `409` `exists` or `full` |
+| `PUT /run/{slug}/source` (a git bundle, at most `SANDBOX_MAX_SOURCE_MB`) | stores the repository for the slug's next run: `200`, `400` when it isn't a bundle, `409` while a run with the slug exists, `413` when too large |
+| `POST /run` `{"slug","repo","base","branch","title","prompt","check":[…],"allow"?:[…],"key","model","max_turns","time_limit_min","budget_usd","continue"?,"thread"?}` | starts a run from its uploaded source: `202` with its status, `400` on a bad spec or without a source, `409` `exists` or `full` |
 | `GET /run/{slug}` | state (`cloning`, `working`, `checking`, `finished`), stop reason, the engine's summary (event and tool counts, result, denials, the gateway's refusal if any), the bundle (commits, files, size), the checks; the engine's final message once finished; never the prompt or the key |
 | `POST /run/{slug}/stop` | ends the engine; `409` once finished |
 | `GET /run/{slug}/bundle` | the git bundle holding `coder/<slug>`; `409` while active, `404` when there were no commits |
-| `DELETE /run/{slug}` | forgets a finished run and wipes its folder; `409` while active |
+| `DELETE /run/{slug}` | forgets a finished run and wipes its folder, or drops a source uploaded for a run that never started; `409` while active |
 | `GET /healthz` | `ok`, `version`, `engine_version`, `running`, `max_runs`, `prompt_version` |
 
 All routes but `/healthz` need `X-Sandbox-Token`.
@@ -292,7 +300,7 @@ Environment (see [sandbox.example.env](sandbox.example.env)):
 | `SANDBOX_BASE_URL` | `http://litellm:4000` | the gateway |
 | `SANDBOX_SMALL_MODEL` | `coding-fast` | the alias for the engine's background calls |
 | `SANDBOX_PROXY`, `SANDBOX_NO_PROXY` | none; `litellm,scheff-coder,localhost,127.0.0.1` | the egress proxy for git, Go, npm and pip, and what bypasses it; no proxy is for local development only |
-| `SANDBOX_GIT_HOST` | `https://github.com` | where repositories are cloned from |
+| `SANDBOX_MAX_SOURCE_MB` | `1024` | the largest repository bundle the service may upload (1 to 8192) |
 | `SANDBOX_GIT_NAME`, `SANDBOX_GIT_EMAIL` | `scheff-coder[bot]` and its noreply address | the commit identity |
 | `SANDBOX_MAX_RUNS` | `1` | runs at once (1 to 4); the service's `max_runs` must not exceed it |
 | `SANDBOX_CHECK_TIMEOUT_MIN` | `10` | each check command's time limit |
@@ -383,9 +391,11 @@ push, and reaches the internet only through an allowlisting proxy; the
 engine runs with a tool allowlist and an environment built from scratch;
 the service refuses to push a diff that touches a deny path, and pushes
 only `coder/<slug>`, never force; `main` is protected on every
-repository the agent may touch. GitHub tokens are minted per push, live
-an hour, travel to git as an environment-passed header and never on a
-command line; errors from GitHub and the gateway are scrubbed of
+repository the agent may touch. GitHub tokens are minted per use (read
+only for a clone, write for the push), scoped to one repository, live
+an hour, stay in the service (the sandbox gets a bundle, never a token),
+and travel to git as an environment-passed header, never on a command
+line or in a clone's config; errors from GitHub and the gateway are scrubbed of
 anything token-shaped before they are logged. Logs carry metadata only.
 
 ## Layout
@@ -402,8 +412,8 @@ internal/sandbox/          the run: engine command line and environment, stream 
 internal/sandbox/sandboxtest/  a fake engine and a file:// repository fixture for tests
 internal/sandboxclient/    the service's client for the sandbox API
 internal/litellm/          virtual keys: generate, spend, delete
-internal/github/           the GitHub App: JWT, installation token, draft pull request, push auth header
-internal/bundle/           apply a bundle onto a fresh clone, check it (ancestry, deny paths, size), push coder/<slug>
+internal/github/           the GitHub App: JWT, installation tokens (read, write), draft pull request, git auth header
+internal/bundle/           fetch a branch into a bundle for the sandbox; apply the sandbox's bundle onto a fresh clone, check it (ancestry, deny paths, size), push coder/<slug>
 internal/runner/           one run end to end, and the summary it writes
 internal/egress/           the CONNECT proxy: allowlist, public-address check, tunnel, counters
 ```

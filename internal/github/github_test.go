@@ -170,10 +170,37 @@ func TestErrorsCarryTheStatusNotTheToken(t *testing.T) {
 	}
 }
 
-func TestPushAuthHeader(t *testing.T) {
-	h := PushAuthHeader("ghs_secret")
+func TestAuthHeader(t *testing.T) {
+	h := AuthHeader("ghs_secret")
 	want := "AUTHORIZATION: basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:ghs_secret"))
 	if h != want {
 		t.Fatalf("header = %q", h)
+	}
+}
+
+// The service's clones (the source it hands the sandbox, the clone it
+// applies the sandbox's bundle to) use a token that can only read the one
+// repository.
+func TestReadToken_OnlyReadsTheRepository(t *testing.T) {
+	key, _ := testKey(t)
+	srv, calls := fakeGitHub(t, 201, `{"token":"ghs_read","expires_at":"2026-12-07T11:00:00Z"}`)
+	app := &App{ID: "4242", InstallationID: "99", Key: key, BaseURL: srv.URL}
+	tok, err := app.ReadToken(context.Background(), "scheff-of-staff/scheff-reader")
+	if err != nil || tok.Value != "ghs_read" {
+		t.Fatalf("token = %+v %v", tok, err)
+	}
+	c := (*calls)[0]
+	if c.method != "POST" || c.path != "/app/installations/99/access_tokens" {
+		t.Fatalf("call = %+v", c)
+	}
+	if repos, _ := c.body["repositories"].([]any); len(repos) != 1 || repos[0] != "scheff-reader" {
+		t.Errorf("repositories = %v", c.body["repositories"])
+	}
+	perms, _ := c.body["permissions"].(map[string]any)
+	if perms["contents"] != "read" || perms["metadata"] != "read" || len(perms) != 2 {
+		t.Errorf("permissions = %v", perms)
+	}
+	if _, err := app.ReadToken(context.Background(), "not a repo"); err == nil {
+		t.Error("a malformed repository was accepted")
 	}
 }

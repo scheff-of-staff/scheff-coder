@@ -7,12 +7,17 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"time"
 )
 
 // Header carries the sandbox token on every call but /healthz.
 const Header = "X-Sandbox-Token"
 
 const maxBody = 1 << 20
+
+// sourceReadTime is how long an upload of a run's source may take: longer
+// than the server's read timeout, which suits the small JSON calls.
+const sourceReadTime = 10 * time.Minute
 
 // Server is the sandbox's HTTP face, for the service only (the internal
 // network, one shared token).
@@ -28,6 +33,7 @@ type Server struct {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.health)
+	mux.HandleFunc("PUT /run/{slug}/source", s.auth(s.source))
 	mux.HandleFunc("POST /run", s.auth(s.start))
 	mux.HandleFunc("GET /run/{slug}", s.auth(s.status))
 	mux.HandleFunc("POST /run/{slug}/stop", s.auth(s.stop))
@@ -65,6 +71,28 @@ func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
 		"ok": true, "version": s.Version, "engine_version": s.EngineVersion,
 		"running": s.Manager.Running(), "max_runs": maxRuns, "prompt_version": PromptVersion,
 	})
+}
+
+// source takes the repository the service fetched for a run: a git
+// bundle, the only way code enters the sandbox.
+func (s *Server) source(w http.ResponseWriter, r *http.Request) {
+	slug := r.PathValue("slug")
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(sourceReadTime))
+	n, err := s.Manager.PutSource(slug, r.Body)
+	switch {
+	case errors.Is(err, ErrInvalid):
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	case errors.Is(err, ErrExists):
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "exists"})
+	case errors.Is(err, ErrTooLarge):
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "too large"})
+	case err != nil:
+		s.log().Error("sandbox.source", "slug", slug, "err", err.Error())
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not store"})
+	default:
+		s.log().Info("sandbox.source_stored", "slug", slug, "size_bytes", n)
+		writeJSON(w, http.StatusOK, map[string]any{"stored": slug, "size_bytes": n})
+	}
 }
 
 func (s *Server) start(w http.ResponseWriter, r *http.Request) {

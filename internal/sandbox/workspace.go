@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -62,6 +63,69 @@ func (w Workspace) git() string {
 	return "git"
 }
 
+// sourcesDir holds the bundles the service uploads, one per run until its
+// clone: beside the runs' folders, which a clone empties first. A slug
+// never starts with a dot, so it can't be a run's folder.
+const sourcesDir = ".sources"
+
+// SourcePath is where slug's next run finds the repository the service
+// fetched for it.
+func (w Workspace) SourcePath(slug string) string {
+	return filepath.Join(w.Root, sourcesDir, slug+".bundle")
+}
+
+// bundleHeads are how a git bundle begins, version 2 or 3.
+var bundleHeads = []string{"# v2 git bundle\n", "# v3 git bundle\n"}
+
+// PutSource stores the repository the service fetched for slug's next
+// run: a git bundle, at most max bytes. It is written beside its place
+// and renamed, so a run never clones half a file; a refused upload leaves
+// nothing.
+func (w Workspace) PutSource(slug string, body io.Reader, max int64) (int64, error) {
+	if !slugRe.MatchString(slug) {
+		return 0, fmt.Errorf("%w: not a slug", ErrInvalid)
+	}
+	if w.Root == "" {
+		return 0, errors.New("source: no workspace root")
+	}
+	head := make([]byte, len(bundleHeads[0]))
+	if _, err := io.ReadFull(body, head); err != nil || !isBundleHead(string(head)) {
+		return 0, fmt.Errorf("%w: not a git bundle", ErrInvalid)
+	}
+	path := w.SourcePath(slug)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return 0, fmt.Errorf("source: %w", err)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), slug+".*.part")
+	if err != nil {
+		return 0, fmt.Errorf("source: %w", err)
+	}
+	defer os.Remove(tmp.Name()) // a no-op once renamed
+	n, err := io.Copy(tmp, io.LimitReader(io.MultiReader(bytes.NewReader(head), body), max+1))
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	switch {
+	case err != nil:
+		return 0, fmt.Errorf("source: %w", err)
+	case n > max:
+		return 0, ErrTooLarge
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		return 0, fmt.Errorf("source: %w", err)
+	}
+	return n, nil
+}
+
+func isBundleHead(s string) bool {
+	for _, h := range bundleHeads {
+		if s == h {
+			return true
+		}
+	}
+	return false
+}
+
 // Dir is the run's folder; RepoDir the clone, HomeDir the engine's home,
 // BundlePath the bundle.
 func (w Workspace) Dir(slug string) string        { return filepath.Join(w.Root, slug) }
@@ -69,11 +133,12 @@ func (w Workspace) RepoDir(slug string) string    { return filepath.Join(w.Root,
 func (w Workspace) HomeDir(slug string) string    { return filepath.Join(w.Root, slug, "home") }
 func (w Workspace) BundlePath(slug string) string { return filepath.Join(w.Root, slug, slug+".bundle") }
 
-// Prepare empties the run's folder, clones base from cloneURL, moves to
-// the run's branch and removes the remote: from here on nothing in the
-// clone knows where it came from. It is a thread's first run.
-func (w Workspace) Prepare(ctx context.Context, slug, cloneURL, base, branch string, env []string) (Prepared, error) {
-	return w.clone(ctx, slug, cloneURL, base, branch, env)
+// Prepare empties the run's folder, clones base from source (the bundle
+// the service uploaded; any clone address in tests), moves to the run's
+// branch and removes the remote: from here on nothing in the clone knows
+// where it came from. It is a thread's first run.
+func (w Workspace) Prepare(ctx context.Context, slug, source, base, branch string, env []string) (Prepared, error) {
+	return w.clone(ctx, slug, source, base, branch, env)
 }
 
 // Continue is Prepare for a later run of a thread: it clones the thread's
@@ -82,16 +147,16 @@ func (w Workspace) Prepare(ctx context.Context, slug, cloneURL, base, branch str
 // bundle holds only its own commits. A branch that isn't the agent's, or
 // that the remote doesn't have, is an error: the service only continues a
 // thread it has pushed.
-func (w Workspace) Continue(ctx context.Context, slug, cloneURL, branch string, env []string) (Prepared, error) {
+func (w Workspace) Continue(ctx context.Context, slug, source, branch string, env []string) (Prepared, error) {
 	if !strings.HasPrefix(branch, "coder/") {
 		return Prepared{}, errors.New("continue: only the agent's own branch is continued")
 	}
-	return w.clone(ctx, slug, cloneURL, branch, "", env)
+	return w.clone(ctx, slug, source, branch, "", env)
 }
 
 // clone empties the run's folder and clones one branch, from; newBranch,
 // when set, is created from it and checked out.
-func (w Workspace) clone(ctx context.Context, slug, cloneURL, from, newBranch string, env []string) (Prepared, error) {
+func (w Workspace) clone(ctx context.Context, slug, source, from, newBranch string, env []string) (Prepared, error) {
 	if !slugRe.MatchString(slug) {
 		return Prepared{}, errors.New("prepare: not a slug")
 	}
@@ -108,7 +173,7 @@ func (w Workspace) clone(ctx context.Context, slug, cloneURL, from, newBranch st
 	// The clone turns off git's background housekeeping (for the engine's
 	// git too): a detached gc would race the wipe after the run.
 	if _, err := w.run(ctx, dir, env, "clone", "--quiet", "-c", "gc.auto=0", "-c", "maintenance.auto=false",
-		"--branch", from, "--single-branch", "--", cloneURL, "repo"); err != nil {
+		"--branch", from, "--single-branch", "--", source, "repo"); err != nil {
 		return Prepared{}, err
 	}
 	steps := [][]string{{"remote", "remove", "origin"}, {"config", "commit.gpgsign", "false"}}

@@ -11,8 +11,8 @@ import (
 )
 
 // sourceRepo builds a small repository and a bare clone of it at
-// <root>/scheff-of-staff/scheff-reader.git, so that CloneURL with GitHost
-// file://<root> finds it. It returns the host and the base commit.
+// <root>/scheff-of-staff/scheff-reader.git, so that cloneURL(host) finds
+// it. It returns the host (file://<root>) and the base commit.
 func sourceRepo(t *testing.T) (host, baseSHA string) {
 	t.Helper()
 	root := t.TempDir()
@@ -48,6 +48,12 @@ func sourceRepo(t *testing.T) (host, baseSHA string) {
 	return "file://" + root, sha
 }
 
+// cloneURL is the fixture's clone address. The workspace clones what
+// it's given, a bundle the service uploaded or (here) a URL.
+func cloneURL(host string) string { return cloneURLOf(host, "scheff-of-staff/scheff-reader") }
+
+func cloneURLOf(host, repo string) string { return host + "/" + repo + ".git" }
+
 func gitIn(t *testing.T, dir string, env []string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", args...)
@@ -63,10 +69,9 @@ func gitIn(t *testing.T, dir string, env []string, args ...string) string {
 func TestWorkspace_PrepareClonesWithoutARemote(t *testing.T) {
 	host, base := sourceRepo(t)
 	e := engine()
-	e.GitHost = host
 	w := Workspace{Root: filepath.Join(t.TempDir(), "work")}
 	env := GitEnv(e, w.HomeDir("reader-undo"))
-	p, err := w.Prepare(context.Background(), "reader-undo", e.CloneURL("scheff-of-staff/scheff-reader"), "main", "coder/reader-undo", env)
+	p, err := w.Prepare(context.Background(), "reader-undo", cloneURL(host), "main", "coder/reader-undo", env)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +94,7 @@ func TestWorkspace_PrepareClonesWithoutARemote(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(p.RepoDir, "junk.txt"), []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := w.Prepare(context.Background(), "reader-undo", e.CloneURL("scheff-of-staff/scheff-reader"), "main", "coder/reader-undo", env); err != nil {
+	if _, err := w.Prepare(context.Background(), "reader-undo", cloneURL(host), "main", "coder/reader-undo", env); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(p.RepoDir, "junk.txt")); err == nil {
@@ -100,11 +105,10 @@ func TestWorkspace_PrepareClonesWithoutARemote(t *testing.T) {
 func TestWorkspace_TheRunHasATempFolderItCanRunProgramsFrom(t *testing.T) {
 	host, _ := sourceRepo(t)
 	e := engine()
-	e.GitHost = host
 	w := Workspace{Root: filepath.Join(t.TempDir(), "work")}
 	home := w.HomeDir("reader-undo")
 	env := GitEnv(e, home)
-	if _, err := w.Prepare(context.Background(), "reader-undo", e.CloneURL("scheff-of-staff/scheff-reader"), "main", "coder/reader-undo", env); err != nil {
+	if _, err := w.Prepare(context.Background(), "reader-undo", cloneURL(host), "main", "coder/reader-undo", env); err != nil {
 		t.Fatal(err)
 	}
 	st, err := os.Stat(TmpDir(home))
@@ -123,19 +127,18 @@ func TestWorkspace_TheRunHasATempFolderItCanRunProgramsFrom(t *testing.T) {
 func TestWorkspace_PrepareRefuses(t *testing.T) {
 	host, _ := sourceRepo(t)
 	e := engine()
-	e.GitHost = host
 	w := Workspace{Root: filepath.Join(t.TempDir(), "work")}
 	env := GitEnv(e, w.HomeDir("x"))
-	if _, err := w.Prepare(context.Background(), "Bad Slug", e.CloneURL("scheff-of-staff/scheff-reader"), "main", "coder/x", env); err == nil {
+	if _, err := w.Prepare(context.Background(), "Bad Slug", cloneURL(host), "main", "coder/x", env); err == nil {
 		t.Error("bad slug accepted")
 	}
-	if _, err := w.Prepare(context.Background(), "x", e.CloneURL("scheff-of-staff/nope"), "main", "coder/x", env); err == nil {
+	if _, err := w.Prepare(context.Background(), "x", cloneURLOf(host, "scheff-of-staff/nope"), "main", "coder/x", env); err == nil {
 		t.Error("missing repository accepted")
 	}
-	if _, err := w.Prepare(context.Background(), "x", e.CloneURL("scheff-of-staff/scheff-reader"), "no-such-branch", "coder/x", env); err == nil {
+	if _, err := w.Prepare(context.Background(), "x", cloneURL(host), "no-such-branch", "coder/x", env); err == nil {
 		t.Error("missing base accepted")
 	}
-	if _, err := (Workspace{}).Prepare(context.Background(), "x", e.CloneURL("scheff-of-staff/scheff-reader"), "main", "coder/x", env); err == nil {
+	if _, err := (Workspace{}).Prepare(context.Background(), "x", cloneURL(host), "main", "coder/x", env); err == nil {
 		t.Error("no root accepted")
 	}
 }
@@ -143,11 +146,10 @@ func TestWorkspace_PrepareRefuses(t *testing.T) {
 func TestWorkspace_BundleHoldsTheRunsCommits(t *testing.T) {
 	host, base := sourceRepo(t)
 	e := engine()
-	e.GitHost = host
 	w := Workspace{Root: filepath.Join(t.TempDir(), "work")}
 	env := GitEnv(e, w.HomeDir("reader-undo"))
 	ctx := context.Background()
-	p, err := w.Prepare(ctx, "reader-undo", e.CloneURL("scheff-of-staff/scheff-reader"), "main", "coder/reader-undo", env)
+	p, err := w.Prepare(ctx, "reader-undo", cloneURL(host), "main", "coder/reader-undo", env)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,11 +204,10 @@ func TestWorkspace_BundleHoldsTheRunsCommits(t *testing.T) {
 func TestWorkspace_RunChecksReportsEveryCommand(t *testing.T) {
 	host, _ := sourceRepo(t)
 	e := engine()
-	e.GitHost = host
 	w := Workspace{Root: filepath.Join(t.TempDir(), "work")}
 	env := GitEnv(e, w.HomeDir("reader-undo"))
 	ctx := context.Background()
-	if _, err := w.Prepare(ctx, "reader-undo", e.CloneURL("scheff-of-staff/scheff-reader"), "main", "coder/reader-undo", env); err != nil {
+	if _, err := w.Prepare(ctx, "reader-undo", cloneURL(host), "main", "coder/reader-undo", env); err != nil {
 		t.Fatal(err)
 	}
 	checks, passed := w.RunChecks(ctx, "reader-undo", []string{"make check", "test -f README.md", " "}, env, 5*time.Second)
