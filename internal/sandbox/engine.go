@@ -33,19 +33,9 @@ type Engine struct {
 	SmallModel string // the alias for the engine's background calls
 	Proxy      string // the egress proxy; empty means direct (tests only)
 	NoProxy    string // hosts reached without the proxy
-	GitHost    string // where repositories are cloned from; default https://github.com
 	GitName    string // commit identity
 	GitEmail   string
 	Path       string // the PATH the engine and the checks run with
-}
-
-// CloneURL is the public clone address of owner/name.
-func (e Engine) CloneURL(repo string) string {
-	host := strings.TrimRight(e.GitHost, "/")
-	if host == "" {
-		host = "https://github.com"
-	}
-	return host + "/" + repo + ".git"
 }
 
 // RunSpec is one run as the service asks for it. The key is the run's

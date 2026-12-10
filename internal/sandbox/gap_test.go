@@ -9,8 +9,7 @@ import (
 // A stop that lands after the run turned working but before the engine
 // process started is a stop, not an error.
 func TestEngine_StoppedBeforeTheProcessStartsIsStopped(t *testing.T) {
-	host, _ := sourceRepo(t)
-	m := testManager(t, fakeEngine(t, sleepBody), host)
+	m := testManager(t, fakeEngine(t, sleepBody))
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	dir := t.TempDir()
@@ -25,10 +24,9 @@ func TestEngine_StoppedBeforeTheProcessStartsIsStopped(t *testing.T) {
 func TestWorkspace_TheCloneRunsNoBackgroundMaintenance(t *testing.T) {
 	host, _ := sourceRepo(t)
 	e := engine()
-	e.GitHost = host
 	w := Workspace{Root: filepath.Join(t.TempDir(), "work")}
 	env := GitEnv(e, w.HomeDir("reader-undo"))
-	p, err := w.Prepare(context.Background(), "reader-undo", e.CloneURL("scheff-of-staff/scheff-reader"), "main", "coder/reader-undo", env)
+	p, err := w.Prepare(context.Background(), "reader-undo", cloneURL(host), "main", "coder/reader-undo", env)
 	if err != nil {
 		t.Fatal(err)
 	}

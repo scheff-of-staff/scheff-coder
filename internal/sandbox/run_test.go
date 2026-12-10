@@ -61,10 +61,10 @@ echo draft > DRAFT.txt
 echo '{"type":"result","subtype":"success","is_error":false,"num_turns":2,"result":"Left a draft."}'
 `
 
-func testManager(t *testing.T, bin, host string) *Manager {
+func testManager(t *testing.T, bin string) *Manager {
 	t.Helper()
 	e := engine()
-	e.Binary, e.GitHost, e.Proxy = bin, host, ""
+	e.Binary, e.Proxy = bin, ""
 	return &Manager{Engine: e, Work: Workspace{Root: filepath.Join(t.TempDir(), "work")}, MaxRuns: 1, CheckTimeout: 5 * time.Second,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), TimeUnit: 50 * time.Millisecond}
 }
@@ -106,8 +106,8 @@ func readHome(t *testing.T, m *Manager, slug, name string) string {
 
 func TestManager_HappyRun(t *testing.T) {
 	host, base := sourceRepo(t)
-	m := testManager(t, fakeEngine(t, happyBody), host)
-	st, err := m.Start(localSpec())
+	m := testManager(t, fakeEngine(t, happyBody))
+	st, err := start(t, m, host, localSpec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,10 +179,10 @@ func TestManager_HappyRun(t *testing.T) {
 
 func TestManager_TimeLimitStopsTheEngineAndKeepsNothingUncommitted(t *testing.T) {
 	host, _ := sourceRepo(t)
-	m := testManager(t, fakeEngine(t, sleepBody), host)
+	m := testManager(t, fakeEngine(t, sleepBody))
 	s := localSpec()
 	s.TimeLimitMin = 2 // 100 ms with the test's unit
-	if _, err := m.Start(s); err != nil {
+	if _, err := start(t, m, host, s); err != nil {
 		t.Fatal(err)
 	}
 	fin := waitFor(t, m, "reader-undo", finished)
@@ -199,8 +199,8 @@ func TestManager_TimeLimitStopsTheEngineAndKeepsNothingUncommitted(t *testing.T)
 
 func TestManager_StopEndsTheRunAndRefusesWhileActive(t *testing.T) {
 	host, _ := sourceRepo(t)
-	m := testManager(t, fakeEngine(t, sleepBody), host)
-	if _, err := m.Start(localSpec()); err != nil {
+	m := testManager(t, fakeEngine(t, sleepBody))
+	if _, err := start(t, m, host, localSpec()); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, m, "reader-undo", func(st Status) bool { return st.State == StateWorking })
@@ -225,7 +225,7 @@ func TestManager_StopEndsTheRunAndRefusesWhileActive(t *testing.T) {
 	if fin.StopReason != ReasonStopped || fin.ElapsedMs > 15000 {
 		t.Fatalf("finished = %+v", fin)
 	}
-	if _, err := m.Start(other); err != nil {
+	if _, err := start(t, m, host, other); err != nil {
 		t.Errorf("start after the slot freed = %v", err)
 	}
 	m.Stop("other") //nolint:errcheck
@@ -234,14 +234,14 @@ func TestManager_StopEndsTheRunAndRefusesWhileActive(t *testing.T) {
 
 func TestManager_StopWhileCloningIsStopped(t *testing.T) {
 	host, _ := sourceRepo(t)
-	m := testManager(t, fakeEngine(t, happyBody), host)
+	m := testManager(t, fakeEngine(t, happyBody))
 	// A git that takes its time over the clone.
 	slow := filepath.Join(t.TempDir(), "git")
 	if err := os.WriteFile(slow, []byte("#!/bin/sh\nif [ \"$1\" = clone ]; then sleep 30; fi\nexec git \"$@\"\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	m.Work.Git = slow
-	if _, err := m.Start(localSpec()); err != nil {
+	if _, err := start(t, m, host, localSpec()); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.Stop("reader-undo"); err != nil {
@@ -255,16 +255,16 @@ func TestManager_StopWhileCloningIsStopped(t *testing.T) {
 
 func TestManager_BudgetAndTurnCapAreToldApart(t *testing.T) {
 	host, _ := sourceRepo(t)
-	m := testManager(t, fakeEngine(t, budgetBody), host)
-	if _, err := m.Start(localSpec()); err != nil {
+	m := testManager(t, fakeEngine(t, budgetBody))
+	if _, err := start(t, m, host, localSpec()); err != nil {
 		t.Fatal(err)
 	}
 	fin := waitFor(t, m, "reader-undo", finished)
 	if fin.StopReason != ReasonBudget || fin.Engine.BudgetHit == nil || fin.Engine.BudgetHit.Where != "synthetic" {
 		t.Fatalf("budget run = %+v", fin)
 	}
-	m2 := testManager(t, fakeEngine(t, turnsBody), host)
-	if _, err := m2.Start(localSpec()); err != nil {
+	m2 := testManager(t, fakeEngine(t, turnsBody))
+	if _, err := start(t, m2, host, localSpec()); err != nil {
 		t.Fatal(err)
 	}
 	fin = waitFor(t, m2, "reader-undo", finished)
@@ -279,8 +279,8 @@ func TestManager_BudgetAndTurnCapAreToldApart(t *testing.T) {
 
 func TestManager_LeftoverChangesAreCommitted(t *testing.T) {
 	host, _ := sourceRepo(t)
-	m := testManager(t, fakeEngine(t, leftoverBody), host)
-	if _, err := m.Start(localSpec()); err != nil {
+	m := testManager(t, fakeEngine(t, leftoverBody))
+	if _, err := start(t, m, host, localSpec()); err != nil {
 		t.Fatal(err)
 	}
 	fin := waitFor(t, m, "reader-undo", finished)
@@ -291,9 +291,10 @@ func TestManager_LeftoverChangesAreCommitted(t *testing.T) {
 
 func TestManager_CloneFailureIsAnError(t *testing.T) {
 	host, _ := sourceRepo(t)
-	m := testManager(t, fakeEngine(t, happyBody), host)
+	m := testManager(t, fakeEngine(t, happyBody))
+	putSource(t, m, host, "reader-undo", "main")
 	s := localSpec()
-	s.Repo = "scheff-of-staff/nope"
+	s.Base = "gone"
 	if _, err := m.Start(s); err != nil {
 		t.Fatal(err)
 	}
@@ -304,7 +305,7 @@ func TestManager_CloneFailureIsAnError(t *testing.T) {
 }
 
 func TestManager_StartRefusesABadSpec(t *testing.T) {
-	m := testManager(t, "claude", "file:///nowhere")
+	m := testManager(t, "claude")
 	s := localSpec()
 	s.Key = ""
 	_, err := m.Start(s)
@@ -318,9 +319,9 @@ func TestManager_StartRefusesABadSpec(t *testing.T) {
 
 func TestManager_TranscriptIsKeptWhenAsked(t *testing.T) {
 	host, _ := sourceRepo(t)
-	m := testManager(t, fakeEngine(t, happyBody), host)
+	m := testManager(t, fakeEngine(t, happyBody))
 	m.Transcripts = filepath.Join(t.TempDir(), "transcripts")
-	if _, err := m.Start(localSpec()); err != nil {
+	if _, err := start(t, m, host, localSpec()); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, m, "reader-undo", finished)

@@ -24,6 +24,7 @@ var (
 	ErrNotFound     = errors.New("sandbox: no such run")
 	ErrState        = errors.New("sandbox: the run's state does not allow this")
 	ErrNoBundle     = errors.New("sandbox: the run produced no commits")
+	ErrTooLarge     = errors.New("sandbox: the repository is larger than the sandbox accepts (SANDBOX_MAX_SOURCE_MB)")
 	ErrUnreachable  = errors.New("sandbox: unreachable")
 )
 
@@ -73,6 +74,40 @@ func (c *Client) Stop(ctx context.Context, slug string) error {
 // Delete forgets a finished run; the sandbox wipes its folder.
 func (c *Client) Delete(ctx context.Context, slug string) error {
 	return c.do(ctx, http.MethodDelete, "/run/"+slug, nil, nil)
+}
+
+// PutSource uploads the repository the service fetched for slug's next
+// run: the bundle file at path. The sandbox clones only this.
+func (c *Client) PutSource(ctx context.Context, slug, path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("sandbox: source: %w", err)
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("sandbox: source: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, strings.TrimRight(c.BaseURL, "/")+"/run/"+slug+"/source", f)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrUnreachable, err)
+	}
+	req.ContentLength = st.Size()
+	if c.Token != "" {
+		req.Header.Set(sandbox.Header, c.Token)
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("Accept", "application/json")
+	res, err := c.client().Do(req)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrUnreachable, err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+		return statusError(res.StatusCode, raw)
+	}
+	return nil
 }
 
 // Bundle downloads a finished run's bundle to dst.
@@ -175,6 +210,8 @@ func statusError(code int, raw []byte) error {
 		return ErrFull
 	case code == http.StatusConflict:
 		return fmt.Errorf("%w: %s", ErrState, body.Error)
+	case code == http.StatusRequestEntityTooLarge:
+		return ErrTooLarge
 	}
 	return fmt.Errorf("sandbox: answered %d: %s", code, cut(string(raw), 200))
 }

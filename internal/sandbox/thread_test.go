@@ -32,10 +32,9 @@ func threadRepo(t *testing.T) (host, baseSHA, tipSHA string) {
 func TestWorkspace_ContinueChecksOutTheThreadsBranchAsPushed(t *testing.T) {
 	host, base, tip := threadRepo(t)
 	e := engine()
-	e.GitHost = host
 	w := Workspace{Root: filepath.Join(t.TempDir(), "work")}
 	env := GitEnv(e, w.HomeDir("reader-undo"))
-	p, err := w.Continue(context.Background(), "reader-undo", e.CloneURL("scheff-of-staff/scheff-reader"), "coder/reader-undo", env)
+	p, err := w.Continue(context.Background(), "reader-undo", cloneURL(host), "coder/reader-undo", env)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,13 +58,12 @@ func TestWorkspace_ContinueChecksOutTheThreadsBranchAsPushed(t *testing.T) {
 func TestWorkspace_ContinueRefusesABranchThatIsNotPushed(t *testing.T) {
 	host, _ := sourceRepo(t)
 	e := engine()
-	e.GitHost = host
 	w := Workspace{Root: filepath.Join(t.TempDir(), "work")}
 	env := GitEnv(e, w.HomeDir("reader-undo"))
-	if _, err := w.Continue(context.Background(), "reader-undo", e.CloneURL("scheff-of-staff/scheff-reader"), "coder/reader-undo", env); err == nil {
+	if _, err := w.Continue(context.Background(), "reader-undo", cloneURL(host), "coder/reader-undo", env); err == nil {
 		t.Fatal("continued a branch the remote doesn't have")
 	}
-	if _, err := w.Continue(context.Background(), "reader-undo", e.CloneURL("scheff-of-staff/scheff-reader"), "main", env); err == nil {
+	if _, err := w.Continue(context.Background(), "reader-undo", cloneURL(host), "main", env); err == nil {
 		t.Fatal("continued a branch that isn't the agent's")
 	}
 }
@@ -73,10 +71,9 @@ func TestWorkspace_ContinueRefusesABranchThatIsNotPushed(t *testing.T) {
 func TestWorkspace_AContinuationsBundleHoldsOnlyItsOwnCommits(t *testing.T) {
 	host, _, tip := threadRepo(t)
 	e := engine()
-	e.GitHost = host
 	w := Workspace{Root: filepath.Join(t.TempDir(), "work")}
 	env := GitEnv(e, w.HomeDir("reader-undo"))
-	p, err := w.Continue(context.Background(), "reader-undo", e.CloneURL("scheff-of-staff/scheff-reader"), "coder/reader-undo", env)
+	p, err := w.Continue(context.Background(), "reader-undo", cloneURL(host), "coder/reader-undo", env)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,10 +164,10 @@ func TestSystemPrompt_AContinuationKnowsTheBranchHoldsEarlierWork(t *testing.T) 
 
 func TestManager_AContinuationStartsFromTheBranchAndSeesTheThread(t *testing.T) {
 	host, _, tip := threadRepo(t)
-	m := testManager(t, fakeEngine(t, happyBody), host)
+	m := testManager(t, fakeEngine(t, happyBody))
 	s := localSpec()
 	s.Continue, s.Thread = true, "### 2026-12-09T11:40:03Z · operator\n\nThe second; keep the old name."
-	if _, err := m.Start(s); err != nil {
+	if _, err := start(t, m, host, s); err != nil {
 		t.Fatal(err)
 	}
 	st := waitFor(t, m, s.Slug, finished)

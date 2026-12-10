@@ -76,8 +76,9 @@ echo '{"type":"result","subtype":"success","is_error":false,"num_turns":3,"total
 )
 
 // Fixture is a small repository and a bare clone of it at
-// <Root>/scheff-of-staff/scheff-reader.git: Host is the file:// base an
-// Engine.GitHost takes, Bare the bare repository (a push target too),
+// <Root>/scheff-of-staff/scheff-reader.git: Host is the file:// base the
+// service clones and pushes through, Bare the bare repository (a push
+// target too),
 // BaseSHA the one commit on main.
 type Fixture struct {
 	Root    string
@@ -107,7 +108,16 @@ func NewFixture(t testing.TB) *Fixture {
 }
 
 // CloneURL is the fixture's clone address for Repo.
-func (f *Fixture) CloneURL() string { return Engine(f, "").CloneURL(Repo) }
+func (f *Fixture) CloneURL() string { return f.Host + "/" + Repo + ".git" }
+
+// Source packs one branch of the fixture the way the service hands it to
+// the sandbox: a bundle holding refs/heads/<branch>.
+func (f *Fixture) Source(t testing.TB, branch string) string {
+	t.Helper()
+	out := filepath.Join(t.TempDir(), "source.bundle")
+	f.Git(t, f.Bare, "bundle", "create", "--quiet", out, "refs/heads/"+branch)
+	return out
+}
 
 // Git runs git in dir with the fixture's environment and fails the test
 // on error. Background housekeeping is off, so no detached git process
@@ -137,7 +147,7 @@ func (f *Fixture) Branches(t testing.TB) []string {
 // Engine is a sandbox engine pointed at the fixture, with bin as the
 // engine executable.
 func Engine(f *Fixture, bin string) sandbox.Engine {
-	return sandbox.Engine{Binary: bin, BaseURL: "http://litellm.test:4000", SmallModel: "coding-fast", GitHost: f.Host,
+	return sandbox.Engine{Binary: bin, BaseURL: "http://litellm.test:4000", SmallModel: "coding-fast",
 		GitName: "scheff-coder[bot]", GitEmail: "scheff-coder[bot]@users.noreply.github.com", Path: "/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin"}
 }
 

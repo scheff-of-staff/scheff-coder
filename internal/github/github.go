@@ -1,7 +1,9 @@
-// Package github speaks to GitHub as the coding agent's GitHub App: an
-// installation token per push, scoped to one repository and alive for an
-// hour, and a draft pull request at the end of a run. The App's private
-// key never leaves the service; tokens are not stored.
+// Package github speaks to GitHub as the coding agent's GitHub App:
+// installation tokens scoped to one repository and alive for an hour (one
+// that only reads, for the service's clones; one that writes, for a
+// push), and a draft pull request at the end of a run. The App's private
+// key never leaves the service; tokens are not stored and never reach the
+// sandbox.
 package github
 
 import (
@@ -121,9 +123,20 @@ func (a *App) JWT() (string, error) {
 }
 
 // InstallationToken mints a token for one repository with the three
-// permissions the agent needs: contents and pull requests to write,
-// metadata to read.
+// permissions a push needs: contents and pull requests to write, metadata
+// to read.
 func (a *App) InstallationToken(ctx context.Context, repo string) (Token, error) {
+	return a.token(ctx, repo, map[string]string{"contents": "write", "pull_requests": "write", "metadata": "read"})
+}
+
+// ReadToken mints a token that can only read one repository: the
+// service's clones (the source it hands the sandbox, and the clone it
+// applies the sandbox's bundle to), which a private repository needs.
+func (a *App) ReadToken(ctx context.Context, repo string) (Token, error) {
+	return a.token(ctx, repo, map[string]string{"contents": "read", "metadata": "read"})
+}
+
+func (a *App) token(ctx context.Context, repo string, perms map[string]string) (Token, error) {
 	if !repoRe.MatchString(repo) {
 		return Token{}, errors.New("github: repository must be owner/name")
 	}
@@ -135,10 +148,7 @@ func (a *App) InstallationToken(ctx context.Context, repo string) (Token, error)
 		return Token{}, err
 	}
 	_, name, _ := strings.Cut(repo, "/")
-	body := map[string]any{
-		"repositories": []string{name},
-		"permissions":  map[string]string{"contents": "write", "pull_requests": "write", "metadata": "read"},
-	}
+	body := map[string]any{"repositories": []string{name}, "permissions": perms}
 	var out struct {
 		Token     string    `json:"token"`
 		ExpiresAt time.Time `json:"expires_at"`
@@ -192,10 +202,10 @@ func (a *App) Comment(ctx context.Context, token, repo string, number int, body 
 	return a.do(ctx, "Bearer "+token, http.MethodPost, fmt.Sprintf("/repos/%s/issues/%d/comments", repo, number), map[string]any{"body": body}, nil, []string{token})
 }
 
-// PushAuthHeader is the http.extraheader value that lets git push with an
-// installation token, so the token travels in the environment, not on a
-// command line or in a remote URL.
-func PushAuthHeader(token string) string {
+// AuthHeader is the http.extraheader value that lets git clone or push
+// with an installation token, so the token travels in the environment,
+// not on a command line, in a remote URL or in a clone's config.
+func AuthHeader(token string) string {
 	return "AUTHORIZATION: basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:"+token))
 }
 

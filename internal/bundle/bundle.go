@@ -1,8 +1,10 @@
-// Package bundle is the service's git work: a bare clone of the base
-// branch, the sandbox's bundle fetched into it, the diff inspected
+// Package bundle is the service's git work: the source a run starts from,
+// fetched and packed for the sandbox (Fetch); then a bare clone of the
+// base branch, the sandbox's bundle fetched into it, the diff inspected
 // against the deny paths and the size limit, and the agent's branch
-// pushed. Never any other ref, never by force; the token for the push
-// travels in the environment, not on the command line.
+// pushed (Apply, Check, Push). Never any other ref, never by force; a
+// token travels in the environment of the one git command that reaches
+// GitHub, never on a command line or in a clone's config.
 package bundle
 
 import (
@@ -41,6 +43,10 @@ type Opts struct {
 	Bundle   string   // the bundle file from the sandbox
 	Env      []string // git's environment: proxy if any, no prompts
 	Git      string   // the git executable; default "git"
+	// AuthHeader, when set, is an http.extraheader value (see the github
+	// package) for the clone: a read-only token, which a private
+	// repository needs.
+	AuthHeader string
 	// Continue applies a later run of a thread: the service clones the
 	// pushed branch, and the bundle must fast-forward it.
 	Continue bool
@@ -96,7 +102,7 @@ func Apply(ctx context.Context, o Opts) (*Applied, error) {
 	}
 	// No background housekeeping in this clone: a detached gc after the
 	// bundle's fetch would race the cleanup after the run.
-	if _, err := a.run(ctx, o.Dir, a.env, "clone", "--quiet", "--bare", "-c", "gc.auto=0", "-c", "maintenance.auto=false",
+	if _, err := a.run(ctx, o.Dir, authEnv(a.env, o.AuthHeader), "clone", "--quiet", "--bare", "-c", "gc.auto=0", "-c", "maintenance.auto=false",
 		"--branch", from, "--single-branch", "--", o.CloneURL, "repo.git"); err != nil {
 		return nil, err
 	}
@@ -183,15 +189,22 @@ func (a *Applied) Push(ctx context.Context, pushURL, authHeader string) error {
 	if pushURL == "" {
 		return errors.New("push: no push URL")
 	}
-	env := append([]string(nil), a.env...)
-	if authHeader != "" {
-		env = append(env, "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http.extraheader", "GIT_CONFIG_VALUE_0="+authHeader)
-	}
 	ref := "refs/heads/" + a.Branch
-	if _, err := a.run(ctx, a.RepoDir, env, "push", "--quiet", "--", pushURL, ref+":"+ref); err != nil {
+	if _, err := a.run(ctx, a.RepoDir, authEnv(a.env, authHeader), "push", "--quiet", "--", pushURL, ref+":"+ref); err != nil {
 		return err
 	}
 	return nil
+}
+
+// authEnv is env with an http.extraheader for one git command, when
+// header is set: the token stays out of argv and out of the clone's
+// config.
+func authEnv(env []string, header string) []string {
+	out := append([]string(nil), env...)
+	if header != "" {
+		out = append(out, "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http.extraheader", "GIT_CONFIG_VALUE_0="+header)
+	}
+	return out
 }
 
 // Cleanup removes the scratch folder.

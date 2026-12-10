@@ -81,7 +81,6 @@ func main() {
 		SmallModel: env("SANDBOX_SMALL_MODEL", "coding-fast"),
 		Proxy:      env("SANDBOX_PROXY", ""),
 		NoProxy:    env("SANDBOX_NO_PROXY", "litellm,scheff-coder,localhost,127.0.0.1"),
-		GitHost:    env("SANDBOX_GIT_HOST", "https://github.com"),
 		GitName:    env("SANDBOX_GIT_NAME", "scheff-coder[bot]"),
 		GitEmail:   env("SANDBOX_GIT_EMAIL", "scheff-coder[bot]@users.noreply.github.com"),
 		Path:       env("PATH", "/usr/local/bin:/usr/bin:/bin"),
@@ -120,7 +119,9 @@ func main() {
 		MaxRuns:      envInt(logger, "SANDBOX_MAX_RUNS", 1, 1, 4),
 		CheckTimeout: time.Duration(envInt(logger, "SANDBOX_CHECK_TIMEOUT_MIN", 10, 1, 120)) * time.Minute,
 		Transcripts:  env("SANDBOX_TRANSCRIPTS", ""),
-		Logger:       logger,
+		// The repository's bundle, uploaded by the service for each run.
+		MaxSourceBytes: int64(envInt(logger, "SANDBOX_MAX_SOURCE_MB", 1024, 1, 8192)) << 20,
+		Logger:         logger,
 	}
 	api := &sandbox.Server{Manager: m, Token: token, Version: version, EngineVersion: engineVersion, Logger: logger}
 	srv := &http.Server{Addr: env("SANDBOX_LISTEN", ":8081"), Handler: api.Handler(), ReadHeaderTimeout: 10 * time.Second,
