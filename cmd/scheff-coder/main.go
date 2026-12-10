@@ -68,6 +68,9 @@ func main() {
 		logger.Error("settings rejected", "path", cfgPath, "err", err.Error())
 		os.Exit(2)
 	}
+	if len(cfg.Repos) == 0 {
+		logger.Warn("coder.no_repos", "reason", "the allowlist is empty: every proposal is refused until a repository is added")
+	}
 
 	v := vaultfs.New(vaultPath)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -107,7 +110,7 @@ func main() {
 			return fmt.Sprintf("ok · engine %s · %d/%d running", h.EngineVersion, h.Running, h.MaxRuns)
 		}
 		logger.Info("coder.runs_on", "sandbox", run.Sandbox.BaseURL, "gateway", run.LiteLLM.BaseURL, "github_app", run.GitHub.ID,
-			"installation", run.GitHub.InstallationID, "max_runs", cfg.MaxRuns, "work", run.Work)
+			"installations", len(run.GitHub.Installations), "default_installation", run.GitHub.InstallationID != "", "max_runs", cfg.MaxRuns, "work", run.Work)
 	}
 
 	dashTok, dwhy := api.DashboardToken(token, os.Getenv("CODER_DASHBOARD_TOKEN"))
@@ -160,10 +163,20 @@ func buildRunner(v *vaultfs.Vault, cfg *config.Config, logger *slog.Logger) (*ru
 	gwKey := os.Getenv("CODER_LITELLM_KEY")
 	sbxToken := os.Getenv("CODER_SANDBOX_TOKEN")
 	appID, instID := env("CODER_GITHUB_APP_ID", ""), env("CODER_GITHUB_INSTALLATION_ID", "")
+	installs, err := github.ParseInstallations(os.Getenv("CODER_GITHUB_INSTALLATIONS"))
+	if err != nil {
+		logger.Error("CODER_GITHUB_INSTALLATIONS rejected", "err", err.Error())
+		os.Exit(2)
+	}
+	installation := instID
+	if installation == "" && len(installs) > 0 {
+		installation = "set"
+	}
 	keyText, keyFile := os.Getenv("CODER_GITHUB_APP_KEY"), env("CODER_GITHUB_APP_KEY_FILE", "")
 	var missing []string
 	for _, c := range []struct{ name, value string }{
-		{"CODER_LITELLM_KEY", gwKey}, {"CODER_SANDBOX_TOKEN", sbxToken}, {"CODER_GITHUB_APP_ID", appID}, {"CODER_GITHUB_INSTALLATION_ID", instID},
+		{"CODER_LITELLM_KEY", gwKey}, {"CODER_SANDBOX_TOKEN", sbxToken}, {"CODER_GITHUB_APP_ID", appID},
+		{"CODER_GITHUB_INSTALLATIONS (or CODER_GITHUB_INSTALLATION_ID)", installation},
 	} {
 		if c.value == "" {
 			missing = append(missing, c.name)
@@ -191,6 +204,14 @@ func buildRunner(v *vaultfs.Vault, cfg *config.Config, logger *slog.Logger) (*ru
 		logger.Error("github app key rejected", "err", err.Error())
 		os.Exit(2)
 	}
+	app := &github.App{ID: appID, Installations: installs, InstallationID: instID, Key: key, BaseURL: env("CODER_GITHUB_API", ""), UserAgent: "scheff-coder/" + version}
+	// A repository whose owner has no installation fails at its first run;
+	// say so now.
+	for _, r := range cfg.Repos {
+		if _, err := app.InstallationFor(r.Name); err != nil {
+			logger.Warn("coder.no_installation", "repo", r.Name, "err", err.Error())
+		}
+	}
 	gitEnv := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + env("HOME", "/tmp"), "LANG=C.UTF-8", "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1"}
 	for _, k := range []string{"HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy", "NO_PROXY", "no_proxy"} {
 		if val := os.Getenv(k); val != "" {
@@ -202,7 +223,7 @@ func buildRunner(v *vaultfs.Vault, cfg *config.Config, logger *slog.Logger) (*ru
 		Config:    cfg,
 		LiteLLM:   &litellm.Client{BaseURL: env("CODER_LITELLM_URL", "http://litellm:4000"), Key: gwKey},
 		Sandbox:   &sandboxclient.Client{BaseURL: env("CODER_SANDBOX_URL", "http://scheff-coder-sandbox:8081"), Token: sbxToken},
-		GitHub:    &github.App{ID: appID, InstallationID: instID, Key: key, BaseURL: env("CODER_GITHUB_API", ""), UserAgent: "scheff-coder/" + version},
+		GitHub:    app,
 		Work:      env("CODER_WORK", "/tmp/scheff-coder"),
 		GitEnv:    gitEnv,
 		CloneHost: env("CODER_GIT_HOST", "https://github.com"),

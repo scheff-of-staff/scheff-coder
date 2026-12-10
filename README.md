@@ -10,7 +10,9 @@ and never touches `main`.
 Design: [scheff-of-staff/docs/coding-agent.md](https://github.com/scheff-of-staff/scheff-of-staff/blob/main/docs/coding-agent.md).
 
 **Status: C1 (service and sandbox) and the service side of C3a (the
-loop) built, as 0.2.0; the dashboard's coding page is next.**
+loop) built; 0.3.0 adds private repositories (the service fetches, the
+sandbox clones a bundle) and one GitHub App installed on several
+owners.**
 What exists: the coding project in the vault with its states, the
 repository allowlist and limits, the propose/approve API, the sandbox
 (below) and the run step: a LiteLLM key per run, the call to the
@@ -88,7 +90,10 @@ answer and each reply; a line in an answer that would read as an entry
 heading is escaped, so an answer cannot forge the operator's message).
 One draft pull request carries the thread: the first run that ends
 `done` with its checks passing opens it, and every later run that pushes
-comments its answer on it. Pushes are fast-forward only; if the operator
+comments its answer on it. Where a repository has no draft pull requests
+(GitHub refuses the draft and says so), it opens as an ordinary one: the
+project's front matter has `pr_draft: false` and the Log says so. Pushes
+are fast-forward only; if the operator
 pushed to the branch while a run worked, the run's commits are not
 pushed and the project is `failed` with that reason.
 
@@ -180,13 +185,15 @@ Environment (see [config.example.env](config.example.env)):
 | `CODER_CONFIG` | `/config/coder.json` | the settings file below |
 | `CODER_LITELLM_URL`, `CODER_LITELLM_KEY` | `http://litellm:4000`, | the gateway and a key allowed to mint keys (`/key/generate`, `/key/info`, `/key/delete`) |
 | `CODER_SANDBOX_URL`, `CODER_SANDBOX_TOKEN` | `http://scheff-coder-sandbox:8081`, | the sandbox and its `X-Sandbox-Token` |
-| `CODER_GITHUB_APP_ID`, `CODER_GITHUB_INSTALLATION_ID` | | the GitHub App (Contents and Pull requests read/write, Metadata read) and its installation on the repositories |
+| `CODER_GITHUB_APP_ID` | | the GitHub App (Contents and Pull requests read/write, Metadata read) |
+| `CODER_GITHUB_INSTALLATIONS` | | the App's installation on each owner whose repositories are in the allowlist: `owner=id` pairs, comma-separated (one App, installed on several organisations or accounts; an owner without an installation fails at its first run, and the service warns at start) |
+| `CODER_GITHUB_INSTALLATION_ID` | | the installation for an owner not in `CODER_GITHUB_INSTALLATIONS` (a single-owner setup needs only this) |
 | `CODER_GITHUB_APP_KEY` or `CODER_GITHUB_APP_KEY_FILE` | | the App's private key, PEM (newlines may be `\n`) or base64, or a file holding it |
 | `CODER_GITHUB_API`, `CODER_GIT_HOST` | `https://api.github.com`, `https://github.com` | where to talk to GitHub; the service fetches every clone (the sandbox's source, the clone it applies the bundle to) and pushes through `CODER_GIT_HOST` |
 | `CODER_WORK` | `/tmp/scheff-coder` | where bundles are applied before the push; emptied after every run |
 
 The run step is on only when the gateway key, the sandbox token and the
-GitHub App (id, installation id, key) are all set. A key that is set but
+GitHub App (id, an installation, key) are all set. A key that is set but
 unreadable stops the service: a misconfiguration must not pass quietly.
 
 Settings file (see [coder.example.json](coder.example.json)), rendered
@@ -195,7 +202,7 @@ service cannot widen its own allowlist:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `repos[]` | required | allowed repositories: `name` (owner/repo), `base` (default `main`), `check` (the commands the engine may run and the sandbox runs last: the gate), `allow` (optional: more commands the engine may run while it works, each by prefix, such as `go test` for one package's tests; one line each, no `*`, never `git`; never the gate) |
+| `repos[]` | none | allowed repositories (empty: the service starts and refuses every proposal): `name` (owner/repo), `base` (default `main`), `check` (the commands the engine may run and the sandbox runs last: the gate), `allow` (optional: more commands the engine may run while it works, each by prefix, such as `go test` for one package's tests; one line each, no `*`, never `git`; never the gate) |
 | `model` | `coding-best` | the LiteLLM alias the engine uses |
 | `default_budget_usd`, `budget_ceiling_usd` | 5, 10 | a run's budget when the task names none, and the most a task may ask for |
 | `default_time_limit_min`, `max_time_limit_min` | 60, 120 | the same for the time limit |

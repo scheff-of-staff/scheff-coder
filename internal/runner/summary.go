@@ -23,6 +23,7 @@ type record struct {
 	spendSource                            string
 	prURL                                  string
 	prNumber                               int
+	prPlain                                bool // opened as an ordinary pull request: the repository has no drafts
 	pushed                                 bool
 	finished                               time.Time
 
@@ -73,6 +74,8 @@ func (rec *record) files() []string {
 
 func (rec *record) outcome() string {
 	switch {
+	case rec.state == "review" && rec.prURL != "" && rec.prPlain:
+		return fmt.Sprintf("review · pull request #%d", rec.prNumber)
 	case rec.state == "review" && rec.prURL != "":
 		return fmt.Sprintf("review · draft pull request #%d", rec.prNumber)
 	case rec.state == "awaiting-input":
@@ -233,7 +236,7 @@ func (rec *record) prBody() string {
 	for _, line := range rec.checksLines() {
 		b.WriteString("- " + line + "\n")
 	}
-	b.WriteString("\nOpened as a draft by scheff-coder, the coding agent of Scheff of Staff, from branch `" + rec.branch + "`. The summary above is the engine's own words; a person reviews before anything merges.\n")
+	b.WriteString("\nOpened by scheff-coder, the coding agent of Scheff of Staff, from branch `" + rec.branch + "`. The summary above is the engine's own words; a person reviews before anything merges.\n")
 	return b.String()
 }
 

@@ -140,11 +140,9 @@ func (c *Config) defaults() {
 	}
 }
 
-// Validate checks the settings after defaults.
+// Validate checks the settings after defaults. An empty allowlist is
+// valid: the service starts and refuses every proposal.
 func (c *Config) Validate() error {
-	if len(c.Repos) == 0 {
-		return errors.New("repos must list at least one repository")
-	}
 	seen := map[string]bool{}
 	for _, r := range c.Repos {
 		if !RepoRe.MatchString(r.Name) || strings.Contains(r.Name, "..") {

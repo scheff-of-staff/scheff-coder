@@ -77,6 +77,7 @@ type run struct {
 	runNo, autoRuns           int
 	prNumber                  int
 	prURL                     string
+	prPlain                   bool // the thread's pull request isn't a draft: the repository has none
 	continued                 bool
 	approvedAt                string
 }
@@ -119,6 +120,7 @@ func (r *Runner) Run(ctx context.Context, slug string) error {
 	x.spentBefore, x.runNo, x.autoRuns = p.SpendUSD, p.Runs+1, p.AutoRuns
 	x.prNumber, _ = strconv.Atoi(p.FM["pr_number"])
 	x.prURL = p.FM["pr_url"]
+	x.prPlain = p.FM["pr_draft"] == "false"
 	x.continued = p.FM["head"] != "" || x.prNumber > 0
 	x.approvedAt = p.FM["approved_at"]
 	if x.approvedAt == "" {
@@ -218,7 +220,7 @@ func (r *Runner) Run(ctx context.Context, slug string) error {
 	rec.state, rec.blockedReason, rec.note = final, blockedReason, note
 	fields := map[string]string{"spend_usd": usd4(x.spentBefore + rec.spend), "commits": strconv.Itoa(rec.commits()),
 		"files_changed": strconv.Itoa(len(rec.files())), "outcome": rec.entryOutcome()}
-	rec.prNumber, rec.prURL = x.prNumber, x.prURL
+	rec.prNumber, rec.prURL, rec.prPlain = x.prNumber, x.prURL, x.prPlain
 	if push {
 		if err := r.transition(x, vaultfs.StatusPushing, nil, fmt.Sprintf("%d commits, %d files", rec.commits(), len(rec.files()))); err != nil {
 			return err
@@ -250,6 +252,11 @@ func (r *Runner) Run(ctx context.Context, slug string) error {
 			rec.prURL, rec.prNumber = created.URL, created.Number
 			fields["pr_url"] = vaultfs.Quote(created.URL)
 			fields["pr_number"] = strconv.Itoa(created.Number)
+			if !created.Draft {
+				rec.prPlain = true
+				fields["pr_draft"] = "false"
+				log.Info("coder.pr_not_draft", "pr", created.Number, "reason", "the repository has no draft pull requests")
+			}
 		}
 	}
 	rec.finished = r.now()
@@ -263,7 +270,10 @@ func (r *Runner) Run(ctx context.Context, slug string) error {
 		logNote = fmt.Sprintf("continuing automatically (%d of %d)", x.autoRuns+1, r.Config.MaxAutoRuns)
 	case vaultfs.StatusReview:
 		logNote = "the answer is in the thread"
-		if rec.prNumber > 0 {
+		switch {
+		case rec.prNumber > 0 && rec.prPlain:
+			logNote = fmt.Sprintf("PR #%d, not a draft: the repository has no draft pull requests", rec.prNumber)
+		case rec.prNumber > 0:
 			logNote = fmt.Sprintf("draft PR #%d", rec.prNumber)
 		}
 	case vaultfs.StatusAwaiting:
