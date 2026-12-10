@@ -29,9 +29,14 @@ import (
 // ErrGitHub wraps every answer that is not what was asked for.
 var ErrGitHub = errors.New("github")
 
-// App is the installed GitHub App.
+// App is the GitHub App, installed on each owner (organisation or
+// account) whose repositories the agent works on.
 type App struct {
-	ID             string
+	ID string
+	// Installations maps an owner, lower case, to the App's installation
+	// on it (ParseInstallations); InstallationID serves an owner not in
+	// it, and may be empty.
+	Installations  map[string]string
 	InstallationID string
 	Key            *rsa.PrivateKey
 	BaseURL        string // https://api.github.com unless a test says otherwise
@@ -55,13 +60,58 @@ type PullRequest struct {
 	Body  string
 }
 
-// Created is the opened pull request.
+// Created is the opened pull request. Draft is false where the
+// repository has no draft pull requests and it opened as an ordinary one.
 type Created struct {
 	Number int
 	URL    string
+	Draft  bool
 }
 
-var repoRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}$`)
+var (
+	repoRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}$`)
+	ownerRe = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$`)
+	idRe    = regexp.MustCompile(`^[0-9]{1,20}$`)
+)
+
+// ParseInstallations reads CODER_GITHUB_INSTALLATIONS: owner=id pairs,
+// comma-separated, an owner at most once (GitHub owners ignore case).
+func ParseInstallations(s string) (map[string]string, error) {
+	out := map[string]string{}
+	for _, pair := range strings.Split(s, ",") {
+		pair = strings.TrimSpace(pair)
+		if pair == "" {
+			continue
+		}
+		owner, id, ok := strings.Cut(pair, "=")
+		owner, id = strings.TrimSpace(owner), strings.TrimSpace(id)
+		switch {
+		case !ok || !ownerRe.MatchString(owner):
+			return nil, fmt.Errorf("github installations: %q is not owner=id", pair)
+		case !idRe.MatchString(id):
+			return nil, fmt.Errorf("github installations: %s: the installation id is a number", owner)
+		}
+		key := strings.ToLower(owner)
+		if _, dup := out[key]; dup {
+			return nil, fmt.Errorf("github installations: %s listed twice", owner)
+		}
+		out[key] = id
+	}
+	return out, nil
+}
+
+// InstallationFor is the installation serving repo's owner, or an error
+// that names the owner and how to add one.
+func (a *App) InstallationFor(repo string) (string, error) {
+	owner, _, _ := strings.Cut(repo, "/")
+	if id := a.Installations[strings.ToLower(owner)]; id != "" {
+		return id, nil
+	}
+	if a.InstallationID != "" {
+		return a.InstallationID, nil
+	}
+	return "", fmt.Errorf("github app: no installation for %s: install the App there and add %s=<installation id> to CODER_GITHUB_INSTALLATIONS", owner, owner)
+}
 
 // ParseKey reads the App's private key as a secrets store may deliver it:
 // PEM (PKCS#1 or PKCS#8), the same with the line breaks written as "\n",
@@ -140,8 +190,9 @@ func (a *App) token(ctx context.Context, repo string, perms map[string]string) (
 	if !repoRe.MatchString(repo) {
 		return Token{}, errors.New("github: repository must be owner/name")
 	}
-	if a.InstallationID == "" {
-		return Token{}, errors.New("github app: installation id is required")
+	inst, err := a.InstallationFor(repo)
+	if err != nil {
+		return Token{}, err
 	}
 	jwt, err := a.JWT()
 	if err != nil {
@@ -153,7 +204,7 @@ func (a *App) token(ctx context.Context, repo string, perms map[string]string) (
 		Token     string    `json:"token"`
 		ExpiresAt time.Time `json:"expires_at"`
 	}
-	if err := a.do(ctx, "Bearer "+jwt, http.MethodPost, "/app/installations/"+a.InstallationID+"/access_tokens", body, &out, nil); err != nil {
+	if err := a.do(ctx, "Bearer "+jwt, http.MethodPost, "/app/installations/"+inst+"/access_tokens", body, &out, nil); err != nil {
 		return Token{}, err
 	}
 	if out.Token == "" {
@@ -162,7 +213,10 @@ func (a *App) token(ctx context.Context, repo string, perms map[string]string) (
 	return Token{Value: out.Token, ExpiresAt: out.ExpiresAt}, nil
 }
 
-// CreateDraftPR opens a draft pull request from a coder/ branch.
+// CreateDraftPR opens a draft pull request from a coder/ branch. Where
+// the repository has no draft pull requests (GitHub refuses the draft
+// with a 422 that says so), it opens an ordinary one and Created.Draft
+// says so; any other refusal is an error.
 func (a *App) CreateDraftPR(ctx context.Context, token, repo string, pr PullRequest) (Created, error) {
 	if !repoRe.MatchString(repo) {
 		return Created{}, errors.New("github: repository must be owner/name")
@@ -178,14 +232,37 @@ func (a *App) CreateDraftPR(ctx context.Context, token, repo string, pr PullRequ
 		Number int    `json:"number"`
 		URL    string `json:"html_url"`
 	}
-	if err := a.do(ctx, "Bearer "+token, http.MethodPost, "/repos/"+repo+"/pulls", body, &out, []string{token}); err != nil {
+	draft := true
+	err := a.do(ctx, "Bearer "+token, http.MethodPost, "/repos/"+repo+"/pulls", body, &out, []string{token})
+	var se *statusError
+	if errors.As(err, &se) && se.code == http.StatusUnprocessableEntity && strings.Contains(strings.ToLower(se.answer), "draft pull requests are not supported") {
+		body["draft"], draft = false, false
+		err = a.do(ctx, "Bearer "+token, http.MethodPost, "/repos/"+repo+"/pulls", body, &out, []string{token})
+	}
+	if err != nil {
 		return Created{}, err
 	}
 	if out.Number == 0 {
 		return Created{}, fmt.Errorf("%w: pulls answered without a number", ErrGitHub)
 	}
-	return Created{Number: out.Number, URL: out.URL}, nil
+	return Created{Number: out.Number, URL: out.URL, Draft: draft}, nil
 }
+
+// statusError is an answer outside 2xx: its code and its text (scrubbed,
+// cut short) for the message, and the whole text for a caller that must
+// tell refusals apart.
+type statusError struct {
+	method, path string
+	code         int
+	answer       string
+	shown        string
+}
+
+func (e *statusError) Error() string {
+	return fmt.Sprintf("%s: %s %s answered %d: %s", ErrGitHub, e.method, e.path, e.code, e.shown)
+}
+
+func (e *statusError) Unwrap() error { return ErrGitHub }
 
 // Comment adds a comment to a pull request: a later run's summary on the
 // thread's draft. The installation token's pull-requests permission
@@ -238,7 +315,7 @@ func (a *App) do(ctx context.Context, auth, method, path string, body, out any, 
 	defer res.Body.Close()
 	answer, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if res.StatusCode < 200 || res.StatusCode > 299 {
-		return fmt.Errorf("%w: %s %s answered %d: %s", ErrGitHub, method, path, res.StatusCode, scrub(cut(string(answer), 200), secrets))
+		return &statusError{method: method, path: path, code: res.StatusCode, answer: string(answer), shown: scrub(cut(string(answer), 200), secrets)}
 	}
 	if out != nil {
 		if err := json.Unmarshal(answer, out); err != nil {

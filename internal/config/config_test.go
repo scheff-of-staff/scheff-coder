@@ -50,7 +50,6 @@ func TestParse_Rejects(t *testing.T) {
 	// absent); nothing below opens a door, so only values that would are
 	// refused.
 	cases := map[string]string{
-		"no repos":        `{"repos": []}`,
 		"bad repo name":   `{"repos": [{"name": "../x", "check": ["make"]}]}`,
 		"no owner":        `{"repos": [{"name": "reader", "check": ["make"]}]}`,
 		"no check":        `{"repos": [{"name": "o/r", "check": []}]}`,
@@ -68,6 +67,22 @@ func TestParse_Rejects(t *testing.T) {
 	for name, body := range cases {
 		if _, err := Parse([]byte(body)); err == nil {
 			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+// An empty allowlist is a coding agent with nothing to work on: the
+// service starts and refuses every proposal, so taking every repository
+// off needs no other step.
+func TestParse_AnEmptyAllowlistStartsAndRefusesEveryProposal(t *testing.T) {
+	for _, body := range []string{`{"repos": []}`, `{}`} {
+		c, err := Parse([]byte(body))
+		if err != nil || len(c.Repos) != 0 {
+			t.Fatalf("%s: %+v %v", body, c, err)
+		}
+		_, err = c.Normalize(Proposal{Repo: "o/r", Prompt: strings.Repeat("x", 40)})
+		if err == nil || !strings.Contains(err.Error(), "not in the allowlist") {
+			t.Errorf("%s: proposal = %v", body, err)
 		}
 	}
 }

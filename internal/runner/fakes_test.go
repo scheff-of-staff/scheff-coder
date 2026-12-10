@@ -81,6 +81,9 @@ type hub struct {
 	readPerms []map[string]any
 	prs       []map[string]any
 	failPR    bool
+	// noDrafts answers a draft as GitHub does where a repository has no
+	// draft pull requests.
+	noDrafts bool
 	// comments are the bodies posted on pull request 7.
 	comments []string
 }
@@ -130,6 +133,11 @@ func newHub(t *testing.T) *hub {
 			}
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
+			if h.noDrafts && body["draft"] == true {
+				w.WriteHeader(422)
+				_, _ = io.WriteString(w, `{"message":"Validation Failed","errors":[{"message":"Draft pull requests are not supported in this repository."}]}`)
+				return
+			}
 			h.prs = append(h.prs, body)
 			w.WriteHeader(201)
 			_ = json.NewEncoder(w).Encode(map[string]any{"number": 7, "html_url": "https://github.test/scheff-of-staff/scheff-reader/pull/7"})

@@ -204,3 +204,83 @@ func TestReadToken_OnlyReadsTheRepository(t *testing.T) {
 		t.Error("a malformed repository was accepted")
 	}
 }
+
+func TestParseInstallations(t *testing.T) {
+	got, err := ParseInstallations(" scheff-of-staff=77, Example-Org=88 ,")
+	if err != nil || len(got) != 2 || got["scheff-of-staff"] != "77" || got["example-org"] != "88" {
+		t.Fatalf("parsed = %v %v", got, err)
+	}
+	if got, err := ParseInstallations(""); err != nil || len(got) != 0 {
+		t.Errorf("empty = %v %v", got, err)
+	}
+	for _, bad := range []string{"scheff-of-staff", "scheff-of-staff=", "=77", "scheff-of-staff=7a", "-bad=1", "a/b=1", "x=1,X=2"} {
+		if _, err := ParseInstallations(bad); err == nil {
+			t.Errorf("%q: accepted", bad)
+		}
+	}
+}
+
+// One App, installed on each owner: a repository's tokens come from its
+// owner's installation; InstallationID serves an owner not listed.
+func TestTokens_ComeFromTheOwnersInstallation(t *testing.T) {
+	key, _ := testKey(t)
+	srv, calls := fakeGitHub(t, 201, `{"token":"ghs_x","expires_at":"2026-12-07T11:00:00Z"}`)
+	app := &App{ID: "4242", Installations: map[string]string{"scheff-of-staff": "77", "example-org": "88"}, Key: key, BaseURL: srv.URL}
+	ctx := context.Background()
+	if _, err := app.ReadToken(ctx, "Example-Org/game"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.InstallationToken(ctx, "scheff-of-staff/scheff-reader"); err != nil {
+		t.Fatal(err)
+	}
+	if got := []string{(*calls)[0].path, (*calls)[1].path}; got[0] != "/app/installations/88/access_tokens" || got[1] != "/app/installations/77/access_tokens" {
+		t.Errorf("paths = %v", got)
+	}
+	_, err := app.ReadToken(ctx, "someone-else/repo")
+	if err == nil || !strings.Contains(err.Error(), "someone-else") || !strings.Contains(err.Error(), "CODER_GITHUB_INSTALLATIONS") {
+		t.Errorf("an owner without an installation = %v", err)
+	}
+	if len(*calls) != 2 {
+		t.Error("GitHub was asked for an owner without an installation")
+	}
+	app.InstallationID = "99"
+	if _, err := app.ReadToken(ctx, "someone-else/repo"); err != nil || (*calls)[2].path != "/app/installations/99/access_tokens" {
+		t.Errorf("the default installation: %v %v", err, (*calls)[2].path)
+	}
+}
+
+// Where a repository has no draft pull requests, the pull request opens
+// as an ordinary one and says so; any other refusal is an error.
+func TestCreateDraftPR_FallsBackWhereDraftsArentAvailable(t *testing.T) {
+	key, _ := testKey(t)
+	var bodies []map[string]any
+	answer := `{"message":"Validation Failed","errors":[{"message":"Draft pull requests are not supported in this repository."}]}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var b map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		bodies = append(bodies, b)
+		w.Header().Set("Content-Type", "application/json")
+		if b["draft"] == true {
+			w.WriteHeader(422)
+			_, _ = io.WriteString(w, answer)
+			return
+		}
+		w.WriteHeader(201)
+		_, _ = io.WriteString(w, `{"number":3,"html_url":"https://github.test/o/r/pull/3"}`)
+	}))
+	defer srv.Close()
+	app := &App{ID: "4242", InstallationID: "99", Key: key, BaseURL: srv.URL}
+	pr := PullRequest{Title: "x", Head: "coder/x", Base: "main", Body: "b"}
+	c, err := app.CreateDraftPR(context.Background(), "ghs_secret", "o/r", pr)
+	if err != nil || c.Number != 3 || c.Draft {
+		t.Fatalf("created = %+v %v", c, err)
+	}
+	if len(bodies) != 2 || bodies[0]["draft"] != true || bodies[1]["draft"] != false {
+		t.Fatalf("bodies = %v", bodies)
+	}
+	answer = `{"message":"Validation Failed","errors":[{"message":"A pull request already exists for o:coder/x."}]}`
+	bodies = nil
+	if _, err := app.CreateDraftPR(context.Background(), "ghs_secret", "o/r", pr); err == nil || len(bodies) != 1 {
+		t.Errorf("another refusal: %v after %d calls", err, len(bodies))
+	}
+}
