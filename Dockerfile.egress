@@ -2,7 +2,7 @@
 # The egress proxy: a static Go binary on Alpine. It tunnels CONNECT to
 # allowlisted hosts and needs nothing else from the image. Compose runs
 # it read-only, without capabilities, as uid 1000.
-FROM --platform=$BUILDPLATFORM golang:1.26.11-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine AS build
 ARG TARGETOS TARGETARCH
 ARG VERSION=dev
 WORKDIR /src

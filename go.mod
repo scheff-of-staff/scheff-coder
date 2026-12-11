@@ -1,3 +1,3 @@
 module github.com/scheff-of-staff/scheff-coder
 
-go 1.26.11
+go 1.26.12

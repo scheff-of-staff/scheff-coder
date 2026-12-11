@@ -4,7 +4,7 @@
 # clone of its own and pushes the agent's branch, so it needs git. Compose
 # sets `user: "1000:1000"` so vault files get the same ownership as every
 # other vault writer.
-FROM --platform=$BUILDPLATFORM golang:1.26.11-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine AS build
 ARG TARGETOS TARGETARCH
 ARG VERSION=dev
 WORKDIR /src
