@@ -164,6 +164,7 @@ func (w Workspace) clone(ctx context.Context, slug, source, from, newBranch stri
 		return Prepared{}, errors.New("prepare: no workspace root")
 	}
 	dir, repo, home := w.Dir(slug), w.RepoDir(slug), w.HomeDir(slug)
+	w.unlockLocal(slug)
 	if err := os.RemoveAll(dir); err != nil {
 		return Prepared{}, fmt.Errorf("prepare: %w", err)
 	}
@@ -292,6 +293,7 @@ func (w Workspace) Wipe(slug string) error {
 	if !slugRe.MatchString(slug) {
 		return errors.New("wipe: not a slug")
 	}
+	w.unlockLocal(slug)
 	return os.RemoveAll(w.Dir(slug))
 }
 

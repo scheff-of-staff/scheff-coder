@@ -23,6 +23,7 @@ import (
 	"github.com/scheff-of-staff/scheff-coder/internal/bundle"
 	"github.com/scheff-of-staff/scheff-coder/internal/config"
 	"github.com/scheff-of-staff/scheff-coder/internal/github"
+	"github.com/scheff-of-staff/scheff-coder/internal/guides"
 	"github.com/scheff-of-staff/scheff-coder/internal/litellm"
 	"github.com/scheff-of-staff/scheff-coder/internal/sandbox"
 	"github.com/scheff-of-staff/scheff-coder/internal/sandboxclient"
@@ -80,6 +81,12 @@ type run struct {
 	prPlain                   bool // the thread's pull request isn't a draft: the repository has none
 	continued                 bool
 	approvedAt                string
+
+	// The operator's texts (C5): the overall guide and the project's
+	// CLAUDE.md from the base branch (sendGuide), and the prompt files.
+	sendGuide bool
+	guides    []sandbox.File
+	local     []sandbox.File
 }
 
 // Run works one approved project: one run of its thread. It returns an
@@ -103,6 +110,7 @@ func (r *Runner) Run(ctx context.Context, slug string) error {
 		return r.fail(x, log, "repository is not in the allowlist: "+p.Repo)
 	}
 	x.check, x.allow = repo.Check, repo.Allow
+	x.sendGuide = repo.SendsGuide()
 	x.base = p.Base
 	if x.base == "" {
 		x.base = repo.Base
@@ -144,6 +152,9 @@ func (r *Runner) Run(ctx context.Context, slug string) error {
 		"runs": strconv.Itoa(x.runNo)}, runLabel(x)); err != nil {
 		return err
 	}
+	if err := r.readGuides(x, log); err != nil {
+		return r.fail(x, log, err.Error())
+	}
 	if err := r.source(ctx, x, log); err != nil {
 		return r.fail(x, log, err.Error())
 	}
@@ -159,7 +170,7 @@ func (r *Runner) Run(ctx context.Context, slug string) error {
 	// from the pushed branch, with the thread so far.
 	spec := sandbox.RunSpec{Slug: slug, Repo: x.repo, Base: x.base, Branch: x.branch, Title: x.title, Prompt: x.prompt, Check: x.check, Allow: x.allow,
 		Key: key.Key, Model: x.model, MaxTurns: r.Config.MaxTurns, TimeLimitMin: x.timeLimit, BudgetUSD: keyBudget,
-		Continue: x.continued, Thread: threadText}
+		Continue: x.continued, Thread: threadText, Guides: x.guides, Local: x.local}
 	if _, err := r.Sandbox.Start(ctx, spec); err != nil {
 		r.dropSource(ctx, slug, log)
 		return r.fail(x, log, "sandbox: "+err.Error())
@@ -175,7 +186,7 @@ func (r *Runner) Run(ctx context.Context, slug string) error {
 	// 3. Collect: spend, the answer and its outcome, the bundle, the
 	// sandbox's folder.
 	rec := &record{slug: slug, runID: x.runID, title: x.title, repo: x.repo, base: x.base, branch: x.branch, status: st, reason: st.StopReason,
-		runNo: x.runNo, autoRuns: x.autoRuns}
+		runNo: x.runNo, autoRuns: x.autoRuns, told: toldList(x)}
 	if stoppedByService {
 		rec.reason = sandbox.ReasonTime
 	}
@@ -318,6 +329,19 @@ func (r *Runner) source(ctx context.Context, x *run, log *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("fetch %s: %w", from, err)
 	}
+	// The project's guide, with the same token: CLAUDE.md as it is on the
+	// base, which only the operator's merges change, even when the run
+	// continues the thread's branch.
+	if x.sendGuide {
+		text, found, err := bundle.ReadBaseFile(ctx, bundle.FetchOpts{Dir: dir + "-guide", CloneURL: r.cloneURL(x.repo), Branch: x.base,
+			AuthHeader: github.AuthHeader(tok.Value), Env: r.GitEnv}, "CLAUDE.md", sandbox.MaxGuide)
+		if err != nil {
+			return fmt.Errorf("the project's guide (CLAUDE.md on %s): %w", x.base, err)
+		}
+		if found && strings.TrimSpace(text) != "" {
+			x.guides = append(x.guides, sandbox.File{Name: sandbox.GuideProject, Text: text})
+		}
+	}
 	err = r.Sandbox.PutSource(ctx, x.slug, path)
 	if errors.Is(err, sandboxclient.ErrExists) {
 		log.Warn("coder.sandbox_stale_run")
@@ -331,6 +355,28 @@ func (r *Runner) source(ctx context.Context, x *run, log *slog.Logger) error {
 	if st, err := os.Stat(path); err == nil {
 		log.Info("coder.source", "from", from, "size_bytes", st.Size())
 	}
+	return nil
+}
+
+// readGuides reads the operator's overall guide and the repository's
+// prompt files from the vault. Over the caps is the run's failure, before
+// any key: the operator trims them on the coding page.
+func (r *Runner) readGuides(x *run, log *slog.Logger) error {
+	overall, err := guides.Overall(r.Vault.Root)
+	if err != nil {
+		return err
+	}
+	if overall != nil {
+		x.guides = append(x.guides, *overall)
+	}
+	if x.local, err = guides.Local(r.Vault.Root, x.repo); err != nil {
+		return err
+	}
+	bytes := 0
+	for _, f := range x.local {
+		bytes += len(f.Text)
+	}
+	log.Info("coder.guides", "overall", overall != nil, "send_project_guide", x.sendGuide, "local_files", len(x.local), "local_bytes", bytes)
 	return nil
 }
 
@@ -394,7 +440,10 @@ func decide(rec *record, cfg *config.Config) (final, blockedReason, note string,
 	commits := rec.commits()
 	checksPassed := rec.status.ChecksPassed != nil && *rec.status.ChecksPassed
 	if commits > 0 {
-		if err := rec.applied.Check(cfg.DenyPaths, cfg.MaxFilesChanged); err != nil {
+		// .local/ is denied whatever the settings say: the operator's prompt
+		// files never leave the sandbox.
+		deny := append(append([]string(nil), cfg.DenyPaths...), config.LocalDeny)
+		if err := rec.applied.Check(deny, cfg.MaxFilesChanged); err != nil {
 			return vaultfs.StatusBlocked, vaultfs.BlockedUnsafe, strings.TrimPrefix(err.Error(), "unsafe: "), false, false
 		}
 	}

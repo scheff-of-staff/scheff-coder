@@ -1,12 +1,15 @@
 package runner
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/scheff-of-staff/scheff-coder/internal/bundle"
+	"github.com/scheff-of-staff/scheff-coder/internal/guides"
 	"github.com/scheff-of-staff/scheff-coder/internal/sandbox"
 	"github.com/scheff-of-staff/scheff-coder/internal/thread"
 )
@@ -36,6 +39,38 @@ type record struct {
 	runNo     int
 	autoRuns  int
 	remaining float64
+
+	// What the run was told besides the brief (C5), by name and hash.
+	told []told
+}
+
+// told is one of the operator's texts a run received.
+type told struct {
+	what, sha string
+	bytes     int
+}
+
+// toldList names a run's guides and prompt files for its record, with a
+// SHA-256 of each text (the text itself stays in the vault or the
+// repository).
+func toldList(x *run) []told {
+	var out []told
+	for _, g := range x.guides {
+		what := "the overall guide (`" + guides.Dir + "/CLAUDE.md`)"
+		if g.Name == sandbox.GuideProject {
+			what = "the project's guide (`CLAUDE.md` on " + x.base + ")"
+		}
+		out = append(out, told{what: what, sha: sha256Hex(g.Text), bytes: len(g.Text)})
+	}
+	for _, f := range x.local {
+		out = append(out, told{what: "prompt file `" + sandbox.LocalDir + "/" + f.Name + "`", sha: sha256Hex(f.Text), bytes: len(f.Text)})
+	}
+	return out
+}
+
+func sha256Hex(s string) string {
+	h := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(h[:])
 }
 
 // entryOutcome is the run's outcome as the thread and the front matter
@@ -195,6 +230,12 @@ func (rec *record) summaryMarkdown() string {
 			}
 		}
 		b.WriteString("\n")
+	}
+	if len(rec.told) > 0 {
+		b.WriteString("- **Told:**\n")
+		for _, t := range rec.told {
+			fmt.Fprintf(&b, "  - %s: %d bytes, sha256 `%s`\n", t.what, t.bytes, t.sha)
+		}
 	}
 	if rec.answer != "" {
 		b.WriteString("\n## The engine's summary\n\n> Model output, as the engine wrote it; the reviewer's judgement applies.\n\n")

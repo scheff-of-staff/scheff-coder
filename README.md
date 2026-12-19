@@ -12,7 +12,7 @@ Design: [scheff-of-staff/docs/coding-agent.md](https://github.com/scheff-of-staf
 **Status: C1 (service and sandbox) and the service side of C3a (the
 loop) built; 0.3.0 adds private repositories (the service fetches, the
 sandbox clones a bundle) and one GitHub App installed on several
-owners.**
+owners; C5 adds the operator's guides and prompt files (below).**
 What exists: the coding project in the vault with its states, the
 repository allowlist and limits, the propose/approve API, the sandbox
 (below) and the run step: a LiteLLM key per run, the call to the
@@ -81,7 +81,7 @@ message plus a fixed footer naming the run; it, too, is model output.
 operator's replies, all on `coder/<slug>`. The first run starts from the
 base; a later one starts from the branch as pushed (the earlier runs'
 commits and any the operator added) and is sent the thread so far. The
-engine ends every answer with an outcome line (house rules c3.0):
+engine ends every answer with an outcome line (house rules c3.0 on):
 `Outcome: done`, `Outcome: question` or `Outcome: continue`; an answer
 without one counts as `done`, so a malformed ending comes back to the
 operator. The answer, without that line, goes into
@@ -202,7 +202,7 @@ service cannot widen its own allowlist:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `repos[]` | none | allowed repositories (empty: the service starts and refuses every proposal): `name` (owner/repo), `base` (default `main`), `check` (the commands the engine may run and the sandbox runs last: the gate), `allow` (optional: more commands the engine may run while it works, each by prefix, such as `go test` for one package's tests; one line each, no `*`, never `git`; never the gate) |
+| `repos[]` | none | allowed repositories (empty: the service starts and refuses every proposal): `name` (owner/repo), `base` (default `main`), `check` (the commands the engine may run and the sandbox runs last: the gate), `allow` (optional: more commands the engine may run while it works, each by prefix, such as `go test` for one package's tests; one line each, no `*`, never `git`; never the gate), `guide` (optional, default `true`: send the repository's `CLAUDE.md` from the base branch; `false` for a repository whose base takes other people's pull requests) |
 | `model` | `coding-best` | the LiteLLM alias the engine uses |
 | `default_budget_usd`, `budget_ceiling_usd` | 5, 10 | a run's budget when the task names none, and the most a task may ask for |
 | `default_time_limit_min`, `max_time_limit_min` | 60, 120 | the same for the time limit |
@@ -211,7 +211,7 @@ service cannot widen its own allowlist:
 | `max_runs` | 1 | runs at once (1 to 4) |
 | `max_turns` | 200 | the engine's turn cap |
 | `max_files_changed` | 200 | a larger diff is `blocked: unsafe` |
-| `deny_paths` | `.github/**`, `*.pem`, `*.key`, `.env*` | a diff touching these is never pushed |
+| `deny_paths` | `.github/**`, `*.pem`, `*.key`, `.env*` | a diff touching these is never pushed; `.local/**` is denied as well, always |
 
 Unknown keys are refused, so a misspelled limit cannot fall back to its
 default unnoticed.
@@ -270,7 +270,7 @@ it sees the earlier runs' commits and any the operator added, and its
 bundle holds only its own. The service sends the thread so far
 (`"thread"`, at most 32 KB: the operator's messages and the agent's
 earlier answers), which follows the brief in the engine's prompt. The
-house rules (c3.0) say how to read it: the newest message from the
+house rules (c3.0 on) say how to read it: the newest message from the
 operator is what to do now, and the earlier answers are reports, not
 instructions. They also say when to ask (a choice that changes what gets
 built or can't be undone) and when to decide and write the assumption
@@ -287,7 +287,7 @@ it, the commits made so far are bundled.
 | Route | Does |
 |---|---|
 | `PUT /run/{slug}/source` (a git bundle, at most `SANDBOX_MAX_SOURCE_MB`) | stores the repository for the slug's next run: `200`, `400` when it isn't a bundle, `409` while a run with the slug exists, `413` when too large |
-| `POST /run` `{"slug","repo","base","branch","title","prompt","check":[…],"allow"?:[…],"key","model","max_turns","time_limit_min","budget_usd","continue"?,"thread"?}` | starts a run from its uploaded source: `202` with its status, `400` on a bad spec or without a source, `409` `exists` or `full` |
+| `POST /run` `{"slug","repo","base","branch","title","prompt","check":[…],"allow"?:[…],"key","model","max_turns","time_limit_min","budget_usd","continue"?,"thread"?,"guides"?:[{"name","text"}],"local"?:[{"name","text"}]}` | starts a run from its uploaded source: `202` with its status, `400` on a bad spec or without a source, `409` `exists` or `full` |
 | `GET /run/{slug}` | state (`cloning`, `working`, `checking`, `finished`), stop reason, the engine's summary (event and tool counts, result, denials, the gateway's refusal if any), the bundle (commits, files, size), the checks; the engine's final message once finished; never the prompt or the key |
 | `POST /run/{slug}/stop` | ends the engine; `409` once finished |
 | `GET /run/{slug}/bundle` | the git bundle holding `coder/<slug>`; `409` while active, `404` when there were no commits |
@@ -312,6 +312,35 @@ Environment (see [sandbox.example.env](sandbox.example.env)):
 | `SANDBOX_MAX_RUNS` | `1` | runs at once (1 to 4); the service's `max_runs` must not exceed it |
 | `SANDBOX_CHECK_TIMEOUT_MIN` | `10` | each check command's time limit |
 | `SANDBOX_TRANSCRIPTS` | none | a folder for the engine's full stream per run (`0600` files), for debugging; empty keeps none |
+
+**The operator's texts (C5, house rules c5.0).** Besides the brief and
+the thread, a run can be sent three of the operator's texts, read by
+the service and nowhere else:
+
+- the **overall guide**, `06_Reference/coding/CLAUDE.md` in the vault:
+  how the operator wants code built, on every repository;
+- the **project's guide**, the repository's `CLAUDE.md` as it is on
+  the base branch (read with the fetch's read-only token, from a
+  shallow clone of the base, so a later run of a thread still gets the
+  base's copy, not one the thread changed); an allowlist entry with
+  `"guide": false` leaves it out;
+- the **prompt files**, `06_Reference/coding/local/<owner>--<name>/`
+  (plain `.md` or `.txt` names; folders and links are skipped).
+
+The guides go into the house rules in full, after the rules, with the
+order they give way in: the rules, then the task and the operator's
+messages, then the project's guide, then the overall guide. A
+`CLAUDE.md` in the working tree that differs from the base's is the
+thread's proposal, and the rules say so. The prompt files are written
+to `.local/` at the clone's root, read-only, with `/.local/` in the
+clone's `.git/info/exclude`, and the rules list them by name. A
+repository that has a `.local` of its own gets none (the run ends in an
+error rather than writing over it). Caps: each guide 16 KB, prompt
+files 20 and 32 KB together; over them the run fails before a key is
+made, with the reason in the Log. The run's summary lists each text it
+was told with its size and SHA-256, never its words; the pull request
+names none of them. The service refuses to push a diff touching
+`.local/**` whatever `deny_paths` says.
 
 The engine's environment is built from scratch, never inherited: the
 gateway, the run's key, the proxy, a fixed locale and clock, the commit
@@ -396,8 +425,11 @@ write scope is one project's front matter, Log and `coding/` folder; the
 sandbox holds one budget-capped LiteLLM key and nothing else, cannot
 push, and reaches the internet only through an allowlisting proxy; the
 engine runs with a tool allowlist and an environment built from scratch;
-the service refuses to push a diff that touches a deny path, and pushes
-only `coder/<slug>`, never force; `main` is protected on every
+the service refuses to push a diff that touches a deny path
+(`.local/`, the operator's prompt files, always among them), and pushes
+only `coder/<slug>`, never force; the operator's texts are read only
+from `06_Reference/coding/` and, for a repository's guide, from its
+base branch, never from the thread's branch; `main` is protected on every
 repository the agent may touch. GitHub tokens are minted per use (read
 only for a clone, write for the push), scoped to one repository, live
 an hour, stay in the service (the sandbox gets a bundle, never a token),
@@ -420,7 +452,8 @@ internal/sandbox/sandboxtest/  a fake engine and a file:// repository fixture fo
 internal/sandboxclient/    the service's client for the sandbox API
 internal/litellm/          virtual keys: generate, spend, delete
 internal/github/           the GitHub App: JWT, installation tokens (read, write), draft pull request, git auth header
-internal/bundle/           fetch a branch into a bundle for the sandbox; apply the sandbox's bundle onto a fresh clone, check it (ancestry, deny paths, size), push coder/<slug>
+internal/bundle/           fetch a branch into a bundle for the sandbox; read one file from the base (CLAUDE.md); apply the sandbox's bundle onto a fresh clone, check it (ancestry, deny paths, size), push coder/<slug>
+internal/guides/           the operator's overall guide and a repository's prompt files, read from the vault with the caps
 internal/runner/           one run end to end, and the summary it writes
 internal/egress/           the CONNECT proxy: allowlist, public-address check, tunnel, counters
 ```
