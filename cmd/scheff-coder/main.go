@@ -92,6 +92,7 @@ func main() {
 	sandboxState := func() string { return "unconfigured" }
 	var stopRun func(context.Context, string) error
 	var liveRun func(context.Context, string) (sandbox.Status, error)
+	var projectGuide func(context.Context, string, string) (string, bool, error)
 	run, why := buildRunner(v, cfg, logger)
 	if run == nil {
 		logger.Warn("coder.runs_off", "reason", why)
@@ -100,6 +101,7 @@ func main() {
 		go q.Run(ctx)
 		enqueue, state = q.Enqueue, q.State
 		stopRun, liveRun = run.Sandbox.Stop, run.Sandbox.Status
+		projectGuide = run.ProjectGuide
 		sandboxState = func() string {
 			hctx, hcancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer hcancel()
@@ -129,6 +131,8 @@ func main() {
 		Sandbox: sandboxState,
 		Stop:    stopRun,
 		Live:    liveRun,
+
+		ProjectGuide: projectGuide,
 	}.Register(mux)
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

@@ -358,6 +358,31 @@ func (r *Runner) source(ctx context.Context, x *run, log *slog.Logger) error {
 	return nil
 }
 
+// ProjectGuide reads an allowlisted repository's CLAUDE.md as it is on
+// base, with a read-only token of its own: what the next run would be
+// sent, for the dashboard (GET /context). A missing file is not found.
+func (r *Runner) ProjectGuide(ctx context.Context, repo, base string) (string, bool, error) {
+	if _, ok := r.Config.Repo(repo); !ok {
+		return "", false, errors.New("not on the allowlist")
+	}
+	tok, err := r.GitHub.ReadToken(ctx, repo)
+	if err != nil {
+		return "", false, fmt.Errorf("github read token: %w", err)
+	}
+	dir, err := os.MkdirTemp(r.Work, "guide-")
+	if err != nil {
+		if err := os.MkdirAll(r.Work, 0o700); err != nil {
+			return "", false, err
+		}
+		if dir, err = os.MkdirTemp(r.Work, "guide-"); err != nil {
+			return "", false, err
+		}
+	}
+	defer os.RemoveAll(dir)
+	return bundle.ReadBaseFile(ctx, bundle.FetchOpts{Dir: filepath.Join(dir, "g"), CloneURL: r.cloneURL(repo), Branch: base,
+		AuthHeader: github.AuthHeader(tok.Value), Env: r.GitEnv}, "CLAUDE.md", sandbox.MaxGuide)
+}
+
 // readGuides reads the operator's overall guide and the repository's
 // prompt files from the vault. Over the caps is the run's failure, before
 // any key: the operator trims them on the coding page.

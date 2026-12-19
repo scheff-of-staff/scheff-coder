@@ -45,7 +45,10 @@ type Service struct {
 	// Both are nil when runs are off.
 	Stop func(ctx context.Context, slug string) error
 	Live func(ctx context.Context, slug string) (sandbox.Status, error)
-	Now  func() time.Time
+	// ProjectGuide reads a repository's CLAUDE.md on a base branch, for
+	// GET /context; nil when runs are off (no GitHub App).
+	ProjectGuide func(ctx context.Context, repo, base string) (string, bool, error)
+	Now          func() time.Time
 }
 
 // DashboardToken returns the dashboard's token to accept, or "" and the
@@ -156,6 +159,7 @@ func (s Service) logger() *slog.Logger {
 // Register adds the routes to mux.
 func (s Service) Register(mux *http.ServeMux) {
 	unauthorized := map[string]string{"error": "missing or invalid " + Header}
+	s.registerContext(mux)
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		running, pending := []string{}, 0

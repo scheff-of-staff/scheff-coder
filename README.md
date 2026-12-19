@@ -12,7 +12,7 @@ Design: [scheff-of-staff/docs/coding-agent.md](https://github.com/scheff-of-staf
 **Status: C1 (service and sandbox) and the service side of C3a (the
 loop) built; 0.3.0 adds private repositories (the service fetches, the
 sandbox clones a bundle) and one GitHub App installed on several
-owners; C5 adds the operator's guides and prompt files (below).**
+owners; 0.4.0 adds the operator's guides and prompt files (C5, below).**
 What exists: the coding project in the vault with its states, the
 repository allowlist and limits, the propose/approve API, the sandbox
 (below) and the run step: a LiteLLM key per run, the call to the
@@ -231,6 +231,7 @@ dashboard's). Answers are JSON.
 | `POST /stop` `{"slug"}` | asks the sandbox to stop a `preparing` or `working` run; `202`. The run ends as at a limit (`blocked: stopped`, its commits pushed). `409` when the sandbox has no such run yet or any more, `503` when runs are off |
 | `GET /tasks` | every coding project: slug, title, states, repository, branch, budget and spend, limits, timestamps, PR, blocked reason, and the thread's numbers (`thread_budget_usd`, `runs`, `auto_runs`, `outcome`, `head`, `your_turn`, `your_turn_since`); never the prompt |
 | `GET /tasks/{slug}` | one task: the same row, its `request` (the brief), its `thread` (each entry's time, who, run, outcome, numbers and text) and, while it runs, `live`: the sandbox's state, elapsed time, assistant turns, tool calls by tool, tool errors and denied calls, never the engine's words |
+| `GET /context?repo=owner/name` | what the next run on an allowlisted repository is sent besides its brief: the overall guide and the prompt files by size and SHA-256, the repository's `CLAUDE.md` on its base with its text (`sent: false` with `"guide": false`), the caps, and any of them that can't be read or is over its cap as an `error` in its place; `404` off the allowlist |
 | `GET /healthz` | `ok`, `version`, `running`, `pending`, `max_runs`, `model`, `repos`, `sandbox` (`unconfigured`, `unreachable`, or the sandbox's engine version and slots) |
 
 Prompts are 20 to 4000 characters; a base branch is a plain branch name
