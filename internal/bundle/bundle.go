@@ -216,6 +216,12 @@ func (a *Applied) Cleanup() error {
 }
 
 func (a *Applied) run(ctx context.Context, dir string, env []string, args ...string) (string, error) {
+	out, err := a.raw(ctx, dir, env, args...)
+	return strings.TrimSpace(out), err
+}
+
+// raw is run without trimming the output: a file's text as it is.
+func (a *Applied) raw(ctx context.Context, dir string, env []string, args ...string) (string, error) {
 	git := a.git
 	if git == "" {
 		git = "git"
@@ -229,7 +235,7 @@ func (a *Applied) run(ctx context.Context, dir string, env []string, args ...str
 	if err := cmd.Run(); err != nil {
 		return "", fmt.Errorf("git %s: %v: %s", args[0], err, cut(errb.String(), 300))
 	}
-	return strings.TrimSpace(out.String()), nil
+	return out.String(), nil
 }
 
 func cut(s string, n int) string {

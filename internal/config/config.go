@@ -28,7 +28,15 @@ type Repo struct {
 	// by prefix (for example "go test", for one package's tests). They
 	// are never the gate: only Check decides whether the branch passes.
 	Allow []string `json:"allow"`
+	// Guide, when false, keeps the repository's own CLAUDE.md out of its
+	// runs: for a repository whose base branch takes other people's pull
+	// requests, so its guide isn't only the operator's. Sent by default.
+	Guide *bool `json:"guide,omitempty"`
 }
+
+// SendsGuide reports whether runs on the repository get its CLAUDE.md
+// from the base branch.
+func (r Repo) SendsGuide() bool { return r.Guide == nil || *r.Guide }
 
 // Config is the parsed settings file with defaults applied.
 type Config struct {
@@ -54,6 +62,11 @@ type Config struct {
 // request's CI runs with the repository's secrets, and credential-like
 // files have no business in a change the agent made.
 var DefaultDenyPaths = []string{".github/**", "*.pem", "*.key", ".env*"}
+
+// LocalDeny is the operator's prompt files' folder in a run's clone. It is
+// denied on every push whatever the settings' deny paths say: those files
+// never leave the sandbox.
+const LocalDeny = ".local/**"
 
 // Limits on the limits, so a settings typo cannot open the door.
 const (

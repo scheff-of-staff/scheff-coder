@@ -135,8 +135,8 @@ func TestUserPrompt_TheThreadComesAfterTheBrief(t *testing.T) {
 }
 
 func TestSystemPrompt_EndsEveryRunWithAnOutcomeLine(t *testing.T) {
-	if PromptVersion != "c3.0" {
-		t.Errorf("PromptVersion = %q, want c3.0 for the loop's rules", PromptVersion)
+	if PromptVersion != "c5.0" {
+		t.Errorf("PromptVersion = %q, want c5.0: the loop's rules and the operator's texts", PromptVersion)
 	}
 	sys := SystemPrompt(spec())
 	for _, want := range []string{"`Outcome: done`", "`Outcome: question`", "`Outcome: continue`", "last line", "`## Questions`",

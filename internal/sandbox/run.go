@@ -369,7 +369,7 @@ func (m *Manager) run(ctx context.Context, r *Run) {
 	defer r.cancel()
 	slug := r.spec.Slug
 	log := m.log().With("slug", slug, "repo", r.spec.Repo)
-	log.Info("sandbox.start", "base", r.spec.Base, "continue", r.spec.Continue, "thread_bytes", len(r.spec.Thread), "model", r.spec.Model,
+	log.Info("sandbox.start", "base", r.spec.Base, "continue", r.spec.Continue, "thread_bytes", len(r.spec.Thread), "guides", len(r.spec.Guides), "local_files", len(r.spec.Local), "model", r.spec.Model,
 		"time_limit_min", r.spec.TimeLimitMin, "max_turns", r.spec.MaxTurns)
 	home := m.Work.HomeDir(slug)
 	gitEnv := GitEnv(m.Engine, home)
@@ -390,6 +390,10 @@ func (m *Manager) run(ctx context.Context, r *Run) {
 			return
 		}
 		m.finish(r, ReasonError, "clone: "+err.Error())
+		return
+	}
+	if err := m.Work.PlaceLocal(ctx, slug, r.spec.Local, gitEnv); err != nil {
+		m.finish(r, ReasonError, err.Error())
 		return
 	}
 	r.set(func() { r.prepared = prep; r.state = StateWorking })
