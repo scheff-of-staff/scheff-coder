@@ -160,6 +160,7 @@ func (s Service) logger() *slog.Logger {
 func (s Service) Register(mux *http.ServeMux) {
 	unauthorized := map[string]string{"error": "missing or invalid " + Header}
 	s.registerContext(mux)
+	s.registerGuideWrites(mux)
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		running, pending := []string{}, 0
