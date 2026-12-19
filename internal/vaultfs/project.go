@@ -8,7 +8,10 @@
 // its coding subtree (04_Projects/<slug>/coding/**). Slugs are
 // validated against the same shape the dashboard enforces, and every
 // derived path is re-checked to stay inside that subtree, so nothing a
-// model wrote can steer a write elsewhere.
+// model wrote can steer a write elsewhere. The one other writer is the
+// guides package, for the operator's saves from the dashboard
+// (06_Reference/coding/CLAUDE.md and its local/ prompt files); no run
+// writes there.
 //
 // State changes go through Transition, which checks the project is in
 // the state the caller saw and that the edge exists, so two workers or
