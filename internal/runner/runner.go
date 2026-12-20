@@ -159,7 +159,7 @@ func (r *Runner) Run(ctx context.Context, slug string) error {
 		return r.fail(x, log, err.Error())
 	}
 	key, err := r.LiteLLM.Generate(ctx, litellm.KeySpec{Alias: "coder-" + slug + "-" + x.runID, BudgetUSD: keyBudget,
-		Duration: strconv.Itoa(x.timeLimit+keyLifeMarginMin) + "m", Models: []string{x.model}, Metadata: map[string]string{"slug": slug, "purpose": "scheff-coder"}})
+		Duration: strconv.Itoa(x.timeLimit+keyLifeMarginMin) + "m", Models: keyModels(x.model, r.Config.SmallModel), Metadata: map[string]string{"slug": slug, "purpose": "scheff-coder"}})
 	if err != nil {
 		r.dropSource(ctx, slug, log)
 		return r.fail(x, log, "gateway key: "+err.Error())
@@ -674,4 +674,13 @@ func cut(s string, n int) string {
 		return string(r[:n]) + "…"
 	}
 	return s
+}
+
+// keyModels are the aliases a run's key allows: the task's model and the
+// engine's small model, which it calls for its own housekeeping.
+func keyModels(model, small string) []string {
+	if small == "" || small == model {
+		return []string{model}
+	}
+	return []string{model, small}
 }
