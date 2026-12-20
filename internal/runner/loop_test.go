@@ -234,7 +234,7 @@ func TestLoop_TheAnswersEntryCarriesTheRunInNumbers(t *testing.T) {
 		t.Fatal(err)
 	}
 	e := rg.thread(t, "reader-undo")
-	if len(e) != 2 || e[1].Meta != "1 commits · 1 files · 1 checks passed · $0.0195 · 3 turns" {
+	if len(e) != 2 || e[1].Meta != "1 commits · 1 files · 1 checks passed · $0.0195 · 3 turns · coding-best · effort default" {
 		t.Fatalf("entry = %+v", e[len(e)-1])
 	}
 }
