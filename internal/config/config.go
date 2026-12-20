@@ -32,8 +32,13 @@ type Repo struct {
 
 // Config is the parsed settings file with defaults applied.
 type Config struct {
-	Repos               []Repo   `json:"repos"`
-	Model               string   `json:"model"`
+	Repos []Repo `json:"repos"`
+	Model string `json:"model"`
+	// Models are the gateway aliases a task may choose; Model, the
+	// default, is always one of them. Effort is a new task's effort, ""
+	// for the engine's own default (nothing sent).
+	Models              []string `json:"models"`
+	Effort              string   `json:"effort"`
 	DefaultBudgetUSD    float64  `json:"default_budget_usd"`
 	BudgetCeilingUSD    float64  `json:"budget_ceiling_usd"`
 	DefaultTimeLimitMin int      `json:"default_time_limit_min"`
@@ -68,6 +73,34 @@ const (
 )
 
 // RepoRe is the shape of a GitHub owner/name.
+// ModelRe is a gateway model alias: it starts with a letter or digit, so
+// it can never be read as a flag on the engine's command line.
+var ModelRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$`)
+
+// Efforts are the engine's effort levels a task may choose; "" is the
+// engine's own default and sends nothing.
+var Efforts = []string{"", "low", "medium", "high", "xhigh", "max"}
+
+// ValidEffort says whether e is one of Efforts.
+func ValidEffort(e string) bool {
+	for _, x := range Efforts {
+		if e == x {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidModel says whether m is on the settings' list of models.
+func (c *Config) ValidModel(m string) bool {
+	for _, x := range c.Models {
+		if m == x {
+			return true
+		}
+	}
+	return false
+}
+
 var RepoRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$`)
 
 // Load reads and validates the settings file.
@@ -99,6 +132,9 @@ func Parse(b []byte) (*Config, error) {
 func (c *Config) defaults() {
 	if c.Model == "" {
 		c.Model = "coding-best"
+	}
+	if !c.ValidModel(c.Model) {
+		c.Models = append([]string{c.Model}, c.Models...)
 	}
 	if c.DefaultBudgetUSD == 0 {
 		c.DefaultBudgetUSD = 5
@@ -143,6 +179,19 @@ func (c *Config) defaults() {
 // Validate checks the settings after defaults. An empty allowlist is
 // valid: the service starts and refuses every proposal.
 func (c *Config) Validate() error {
+	models := map[string]bool{}
+	for _, m := range c.Models {
+		if !ModelRe.MatchString(m) {
+			return fmt.Errorf("models: %q is not a model alias", m)
+		}
+		if models[m] {
+			return fmt.Errorf("models: %q listed twice", m)
+		}
+		models[m] = true
+	}
+	if !ValidEffort(c.Effort) {
+		return fmt.Errorf("effort must be one of %q", Efforts)
+	}
 	seen := map[string]bool{}
 	for _, r := range c.Repos {
 		if !RepoRe.MatchString(r.Name) || strings.Contains(r.Name, "..") {

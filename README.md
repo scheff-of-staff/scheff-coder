@@ -143,7 +143,8 @@ budget_usd: 5                         # each run's slice
 thread_budget_usd: 20                 # the whole thread; optional
 spend_usd: 0                          # the thread's so far
 time_limit_min: 60                    # each run
-model: coding-best                    # a LiteLLM alias
+model: coding-best                    # a LiteLLM alias, on the settings' models list
+effort: high                          # the engine's effort; optional (absent: its default)
 tags:
   - project
   - coding
@@ -203,7 +204,9 @@ service cannot widen its own allowlist:
 | Key | Default | Meaning |
 |---|---|---|
 | `repos[]` | none | allowed repositories (empty: the service starts and refuses every proposal): `name` (owner/repo), `base` (default `main`), `check` (the commands the engine may run and the sandbox runs last: the gate), `allow` (optional: more commands the engine may run while it works, each by prefix, such as `go test` for one package's tests; one line each, no `*`, never `git`; never the gate) |
-| `model` | `coding-best` | the LiteLLM alias the engine uses |
+| `model` | `coding-best` | the LiteLLM alias a new task uses |
+| `models` | `[model]` | the aliases a task may be switched to (`model` is always one); each starts with a letter or digit |
+| `effort` | none | a new task's effort: `low`, `medium`, `high`, `xhigh` or `max`; none leaves it to the engine's default |
 | `default_budget_usd`, `budget_ceiling_usd` | 5, 10 | a run's budget when the task names none, and the most a task may ask for |
 | `default_time_limit_min`, `max_time_limit_min` | 60, 120 | the same for the time limit |
 | `default_thread_budget_usd`, `thread_budget_ceiling_usd` | 20, 50 | a thread's budget when the task names none, and the most it may have (at least one run's; the ceiling at most 500) |
@@ -224,13 +227,14 @@ dashboard's). Answers are JSON.
 | Route | Does |
 |---|---|
 | `POST /propose` `{"title","repo","prompt","slug"?,"base"?,"budget_usd"?,"time_limit_min"?,"thread_budget_usd"?}` | validates against the allowlist and the ceilings, writes the project file; `201` with the slug (derived from the title when not given), `400` on a bad proposal, `409` when the slug exists |
+| `POST /settings` `{"slug","model"?,"effort"?}` | the model and effort the next run uses, before approval or on the operator's turn: `model` from the settings' `models`, `effort` one of `""` (the engine's default), `low`, `medium`, `high`, `xhigh`, `max`; either may be left out to keep it. `400` off the list, `409` while a run is queued or on. The Log names both |
 | `POST /request` `{"slug","prompt"}` | replaces the brief while `proposed` (the same checks as a proposal); `409` after approval: from then on the brief is the record of what ran |
 | `POST /approve` `{"slug"}` | `proposed` → `approved`; `200` `{"queued": …}`, `404` unknown, `409` when not `proposed` |
-| `POST /reply` `{"slug","message","thread_budget_usd"?}` | on the operator's turn: the message (1 to 4000 characters) goes into `thread.md` (after the brief, when no run wrote the file yet), the automatic-run count starts again, and the task is `approved` and queued; `thread_budget_usd` raises (or lowers) the thread's budget, above what it has spent and at most the ceiling. `400` when the thread has less than $0.10 left and the reply gives it no more; `409` when it is not the operator's turn. The Log says a reply came, never what it said |
+| `POST /reply` `{"slug","message","thread_budget_usd"?,"model"?,"effort"?}` | on the operator's turn: the message (1 to 4000 characters) goes into `thread.md` (after the brief, when no run wrote the file yet), the automatic-run count starts again, and the task is `approved` and queued; `thread_budget_usd` raises (or lowers) the thread's budget, above what it has spent and at most the ceiling; `model` and `effort` set the next run's, as `POST /settings` checks them (a bad one refuses the whole reply). `400` when the thread has less than $0.10 left and the reply gives it no more; `409` when it is not the operator's turn. The Log says a reply came, never what it said |
 | `POST /close` `{"slug"}` | a proposal or a task on the operator's turn → `done`; `409` while a run is on |
 | `POST /stop` `{"slug"}` | asks the sandbox to stop a `preparing` or `working` run; `202`. The run ends as at a limit (`blocked: stopped`, its commits pushed). `409` when the sandbox has no such run yet or any more, `503` when runs are off |
-| `GET /tasks` | every coding project: slug, title, states, repository, branch, budget and spend, limits, timestamps, PR, blocked reason, and the thread's numbers (`thread_budget_usd`, `runs`, `auto_runs`, `outcome`, `head`, `your_turn`, `your_turn_since`); never the prompt |
-| `GET /tasks/{slug}` | one task: the same row, its `request` (the brief), its `thread` (each entry's time, who, run, outcome, numbers and text) and, while it runs, `live`: the sandbox's state, elapsed time, assistant turns, tool calls by tool, tool errors and denied calls, never the engine's words |
+| `GET /tasks` | every coding project: slug, title, states, repository, branch, budget and spend, limits, timestamps, PR, blocked reason, and the thread's numbers (`thread_budget_usd`, `runs`, `auto_runs`, `outcome`, `head`, `your_turn`, `your_turn_since`), and the `model` and `effort` the next run uses; never the prompt |
+| `GET /tasks/{slug}` | one task: the same row, its `request` (the brief), its `thread` (each entry's time, who, run, outcome, numbers and text; an answer's numbers end with the model and effort it ran with), `choices` (`models` and `efforts`, for a form) and, while it runs, `live`: the sandbox's state, elapsed time, assistant turns, tool calls by tool, tool errors and denied calls, never the engine's words |
 | `GET /healthz` | `ok`, `version`, `running`, `pending`, `max_runs`, `model`, `repos`, `sandbox` (`unconfigured`, `unreachable`, or the sandbox's engine version and slots) |
 
 Prompts are 20 to 4000 characters; a base branch is a plain branch name
@@ -317,7 +321,13 @@ The engine's environment is built from scratch, never inherited: the
 gateway, the run's key, the proxy, a fixed locale and clock, the commit
 identity, and the switches that keep the engine from phoning anywhere
 else (telemetry, error reporting and updates off). The key is never on a
-command line. The house rules the engine runs with are `SystemPrompt`
+command line. A task's effort, when it has one, is
+`CLAUDE_CODE_EFFORT_LEVEL`, with `CLAUDE_CODE_ALWAYS_ENABLE_EFFORT=1`
+because the model is a gateway alias the engine does not recognise; by
+variable rather than flag, so an engine too old for it ignores it
+instead of refusing to start. Without an effort neither is set and the
+engine sends none. The model must start with a letter or digit, so it
+is never read as a flag. The house rules the engine runs with are `SystemPrompt`
 in `internal/sandbox/engine.go`; they carry a version (`prompt_version`)
 in every run's record.
 

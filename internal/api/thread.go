@@ -112,9 +112,11 @@ func (s Service) registerThread(mux *http.ServeMux) {
 			Slug            string  `json:"slug"`
 			Message         string  `json:"message"`
 			ThreadBudgetUSD float64 `json:"thread_budget_usd"`
+			Model           *string `json:"model"`
+			Effort          *string `json:"effort"`
 		}
 		if err := decode(w, r, 32<<10, &body); err != nil {
-			writeJSON(w, 400, map[string]string{"error": "body must be JSON with slug, message and optionally thread_budget_usd"})
+			writeJSON(w, 400, map[string]string{"error": "body must be JSON with slug, message and optionally thread_budget_usd, model, effort"})
 			return
 		}
 		msg := strings.TrimSpace(body.Message)
@@ -124,6 +126,10 @@ func (s Service) registerThread(mux *http.ServeMux) {
 			return
 		case strings.ContainsRune(msg, 0):
 			writeJSON(w, 400, map[string]string{"error": "message contains a NUL byte"})
+			return
+		}
+		if msg := s.badRunSettings(body.Model, body.Effort); msg != "" {
+			writeJSON(w, 400, map[string]string{"error": msg})
 			return
 		}
 		p, ok := s.load(w, body.Slug, "reply")
@@ -136,6 +142,12 @@ func (s Service) registerThread(mux *http.ServeMux) {
 		}
 		now := s.now()
 		fields := map[string]string{"auto_runs": "0", "your_turn_since": `""`, "replied_at": now.Format(time.RFC3339)}
+		if body.Model != nil {
+			fields["model"] = vaultfs.Quote(*body.Model)
+		}
+		if body.Effort != nil {
+			fields["effort"] = vaultfs.Quote(*body.Effort)
+		}
 		if b := body.ThreadBudgetUSD; b != 0 {
 			if b <= p.SpendUSD || b > s.Config.ThreadBudgetCeilingUSD {
 				writeJSON(w, 400, map[string]string{"error": fmt.Sprintf("thread_budget_usd must be above the $%.2f spent and at most %g", p.SpendUSD, s.Config.ThreadBudgetCeilingUSD)})
@@ -170,7 +182,7 @@ func (s Service) registerThread(mux *http.ServeMux) {
 		if s.Enqueue != nil {
 			queued = s.Enqueue(body.Slug)
 		}
-		s.logger().Info("coder.reply", "slug", body.Slug, "from", from, "bytes", len(msg), "thread_budget_usd", body.ThreadBudgetUSD, "queued", queued)
+		s.logger().Info("coder.reply", "slug", body.Slug, "from", from, "bytes", len(msg), "thread_budget_usd", body.ThreadBudgetUSD, "model", deref(body.Model), "effort", deref(body.Effort), "queued", queued)
 		writeJSON(w, 200, map[string]any{"slug": body.Slug, "coding_status": vaultfs.StatusApproved, "queued": queued})
 	})
 
@@ -248,6 +260,58 @@ func (s Service) registerThread(mux *http.ServeMux) {
 		writeJSON(w, 202, map[string]any{"slug": body.Slug, "stopping": true})
 	})
 
+	// POST /settings: the model and effort the next run uses, before
+	// approval or on the operator's turn. Either may be left out to keep it.
+	mux.HandleFunc("POST /settings", func(w http.ResponseWriter, r *http.Request) {
+		if !authed(s.Tokens, r) {
+			writeJSON(w, 401, unauthorized)
+			return
+		}
+		var body struct {
+			Slug   string  `json:"slug"`
+			Model  *string `json:"model"`
+			Effort *string `json:"effort"`
+		}
+		if err := decode(w, r, 4<<10, &body); err != nil {
+			writeJSON(w, 400, map[string]string{"error": "body must be JSON with slug and model, effort or both"})
+			return
+		}
+		if body.Model == nil && body.Effort == nil {
+			writeJSON(w, 400, map[string]string{"error": "give model, effort or both"})
+			return
+		}
+		if msg := s.badRunSettings(body.Model, body.Effort); msg != "" {
+			writeJSON(w, 400, map[string]string{"error": msg})
+			return
+		}
+		p, ok := s.load(w, body.Slug, "settings")
+		if !ok {
+			return
+		}
+		model, effort := p.Model, p.Effort
+		if model == "" {
+			model = s.Config.Model
+		}
+		if body.Model != nil {
+			model = *body.Model
+		}
+		if body.Effort != nil {
+			effort = *body.Effort
+		}
+		err := s.Vault.SetRunSettings(body.Slug, model, effort)
+		switch {
+		case errors.Is(err, vaultfs.ErrState):
+			notYourTurn(w, p, "the model and effort change before approval or on the operator's turn")
+			return
+		case err != nil:
+			s.logger().Error("coder.settings_write", "slug", body.Slug, "err", err.Error())
+			writeJSON(w, 500, map[string]string{"error": "could not update the project"})
+			return
+		}
+		s.logger().Info("coder.settings", "slug", body.Slug, "model", model, "effort", effort)
+		writeJSON(w, 200, map[string]any{"slug": body.Slug, "model": model, "effort": effort})
+	})
+
 	// POST /request: edit the brief while the task is proposed.
 	mux.HandleFunc("POST /request", func(w http.ResponseWriter, r *http.Request) {
 		if !authed(s.Tokens, r) {
@@ -315,6 +379,27 @@ func (s Service) registerThread(mux *http.ServeMux) {
 			}
 		}
 		writeJSON(w, 200, map[string]any{"task": s.toTask(p), "request": p.Request, "your_turn": vaultfs.YourTurn(p.Status),
-			"thread": entries, "live": lv})
+			"choices": map[string]any{"models": s.Config.Models, "efforts": config.Efforts},
+			"thread":  entries, "live": lv})
 	})
+}
+
+// badRunSettings checks a requested model and effort against the
+// settings; "" when both are fine (or absent). The message never repeats
+// the value.
+func (s Service) badRunSettings(model, effort *string) string {
+	if model != nil && !s.Config.ValidModel(*model) {
+		return fmt.Sprintf("model must be one of %q", s.Config.Models)
+	}
+	if effort != nil && !config.ValidEffort(*effort) {
+		return fmt.Sprintf("effort must be one of %q", config.Efforts)
+	}
+	return ""
+}
+
+func deref(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
 }

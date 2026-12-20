@@ -241,11 +241,19 @@ func (rec *record) prBody() string {
 }
 
 // metaLine is the run in numbers, for its thread entry: commits, files,
-// checks, the gateway's spend, turns.
+// checks, the gateway's spend, turns, then the model and effort it ran
+// with.
 func (rec *record) metaLine() string {
 	parts := []string{fmt.Sprintf("%d commits", rec.commits()), fmt.Sprintf("%d files", len(rec.files())), rec.checksSummary(), "$" + usd4(rec.spend)}
 	if e := rec.engine(); e != nil && e.Result != nil {
 		parts = append(parts, fmt.Sprintf("%d turns", e.Result.Turns))
+	}
+	if m := rec.status.Model; m != "" {
+		effort := rec.status.Effort
+		if effort == "" {
+			effort = "default"
+		}
+		parts = append(parts, m, "effort "+effort)
 	}
 	return strings.Join(parts, " · ")
 }

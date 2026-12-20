@@ -41,19 +41,22 @@ type Engine struct {
 // RunSpec is one run as the service asks for it. The key is the run's
 // budget-capped gateway key; it reaches the engine by environment only.
 type RunSpec struct {
-	Slug         string   `json:"slug"`
-	Repo         string   `json:"repo"`   // owner/name, from the service's allowlist
-	Base         string   `json:"base"`   // the branch to clone
-	Branch       string   `json:"branch"` // must be coder/<slug>
-	Title        string   `json:"title"`
-	Prompt       string   `json:"prompt"`
-	Check        []string `json:"check"`           // the repository's check commands
-	Allow        []string `json:"allow,omitempty"` // more commands the engine may run; never the gate
-	Key          string   `json:"key"`
-	Model        string   `json:"model"`
-	MaxTurns     int      `json:"max_turns"`
-	TimeLimitMin int      `json:"time_limit_min"`
-	BudgetUSD    float64  `json:"budget_usd"`
+	Slug   string   `json:"slug"`
+	Repo   string   `json:"repo"`   // owner/name, from the service's allowlist
+	Base   string   `json:"base"`   // the branch to clone
+	Branch string   `json:"branch"` // must be coder/<slug>
+	Title  string   `json:"title"`
+	Prompt string   `json:"prompt"`
+	Check  []string `json:"check"`           // the repository's check commands
+	Allow  []string `json:"allow,omitempty"` // more commands the engine may run; never the gate
+	Key    string   `json:"key"`
+	Model  string   `json:"model"`
+	// Effort is the engine's effort level, "" for its own default. It
+	// reaches the engine by environment only.
+	Effort       string  `json:"effort,omitempty"`
+	MaxTurns     int     `json:"max_turns"`
+	TimeLimitMin int     `json:"time_limit_min"`
+	BudgetUSD    float64 `json:"budget_usd"`
 	// Continue makes a later run of a thread: it clones Branch as pushed
 	// instead of creating it from Base.
 	Continue bool `json:"continue,omitempty"`
@@ -85,6 +88,10 @@ func (s RunSpec) Validate() error {
 		return errors.New("key: empty")
 	case strings.TrimSpace(s.Model) == "":
 		return errors.New("model: empty")
+	case !config.ModelRe.MatchString(s.Model):
+		return errors.New("model: not a model alias")
+	case !config.ValidEffort(s.Effort):
+		return errors.New("effort: not one of the engine's levels")
 	case s.MaxTurns <= 0:
 		return errors.New("max_turns: must be positive")
 	case s.TimeLimitMin <= 0:
@@ -283,6 +290,14 @@ func Env(e Engine, spec RunSpec, home string) []string {
 	m["ANTHROPIC_API_KEY"] = spec.Key
 	if e.SmallModel != "" {
 		m["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = e.SmallModel
+	}
+	// The effort, when the task chose one. By variable, not flag: an
+	// engine too old for it ignores a variable but refuses a flag. The
+	// model is a gateway alias the engine does not recognise, so without
+	// ALWAYS_ENABLE it would send no effort at all.
+	if spec.Effort != "" {
+		m["CLAUDE_CODE_EFFORT_LEVEL"] = spec.Effort
+		m["CLAUDE_CODE_ALWAYS_ENABLE_EFFORT"] = "1"
 	}
 	for _, k := range []string{"DISABLE_TELEMETRY", "DISABLE_ERROR_REPORTING", "DISABLE_AUTOUPDATER", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"} {
 		m[k] = "1"

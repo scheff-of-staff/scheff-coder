@@ -178,6 +178,7 @@ type Project struct {
 	Base         string
 	Branch       string
 	Model        string
+	Effort       string  // "" for the engine's default
 	BudgetUSD    float64 // each run's
 	SpendUSD     float64 // the thread's so far
 	TimeLimitMin int
@@ -261,7 +262,7 @@ func (v *Vault) Load(slug string) (*Project, error) {
 		return nil, fmt.Errorf("%w: %s", ErrNotCoding, slug)
 	}
 	p := &Project{Slug: slug, FM: kv, Status: kv["coding_status"], Repo: kv["repo"], Base: kv["base"],
-		Branch: kv["branch"], Model: kv["model"]}
+		Branch: kv["branch"], Model: kv["model"], Effort: kv["effort"]}
 	p.BudgetUSD, _ = strconv.ParseFloat(kv["budget_usd"], 64)
 	p.SpendUSD, _ = strconv.ParseFloat(kv["spend_usd"], 64)
 	p.TimeLimitMin, _ = strconv.Atoi(kv["time_limit_min"])
@@ -284,6 +285,7 @@ type NewProject struct {
 	Repo         string
 	Base         string
 	Model        string
+	Effort       string // written when set
 	Source       string // "form" or "file"; goes into the Log, the prompt never does
 	BudgetUSD    float64
 	TimeLimitMin int
@@ -330,6 +332,11 @@ func (v *Vault) Create(slug string, np NewProject) error {
 		"spend_usd: 0",
 		"time_limit_min: "+strconv.Itoa(np.TimeLimitMin),
 		"model: "+scalar(np.Model),
+	)
+	if np.Effort != "" {
+		lines = append(lines, "effort: "+scalar(np.Effort))
+	}
+	lines = append(lines,
 		"tags:",
 		"  - project",
 		"  - coding",
@@ -519,6 +526,26 @@ func (v *Vault) Reply(slug, header, entry string, fields map[string]string, note
 		}
 		return nil
 	}, nil, all, text)
+}
+
+// SetRunSettings sets the model and effort the next run uses ("" effort:
+// the engine's default). Only before approval or on the operator's turn;
+// ErrState while a run is queued or on, and nothing is written. The
+// caller has checked both against the settings.
+func (v *Vault) SetRunSettings(slug, model, effort string) error {
+	m := v.lock(slug)
+	m.Lock()
+	defer m.Unlock()
+	shown := effort
+	if shown == "" {
+		shown = "default"
+	}
+	return v.applyLocked(slug, func(kv map[string]string) error {
+		if st := kv["coding_status"]; st != StatusProposed && !YourTurn(st) {
+			return fmt.Errorf("%w: %s is %q; the model and effort change before approval or on the operator's turn", ErrState, slug, st)
+		}
+		return nil
+	}, nil, map[string]string{"model": scalar(model), "effort": scalar(effort)}, "run settings · model "+model+", effort "+shown)
 }
 
 // SetRequest replaces the brief (the ## Request section) while the project
