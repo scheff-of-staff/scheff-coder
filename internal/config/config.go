@@ -37,8 +37,11 @@ type Config struct {
 	// Models are the gateway aliases a task may choose; Model, the
 	// default, is always one of them. Effort is a new task's effort, ""
 	// for the engine's own default (nothing sent).
-	Models              []string `json:"models"`
-	Effort              string   `json:"effort"`
+	Models []string `json:"models"`
+	Effort string   `json:"effort"`
+	// SmallModel is the alias the engine calls for its own housekeeping,
+	// the sandbox's SANDBOX_SMALL_MODEL; a run's key allows it too.
+	SmallModel          string   `json:"small_model"`
 	DefaultBudgetUSD    float64  `json:"default_budget_usd"`
 	BudgetCeilingUSD    float64  `json:"budget_ceiling_usd"`
 	DefaultTimeLimitMin int      `json:"default_time_limit_min"`
@@ -133,6 +136,9 @@ func (c *Config) defaults() {
 	if c.Model == "" {
 		c.Model = "coding-best"
 	}
+	if c.SmallModel == "" {
+		c.SmallModel = "coding-fast"
+	}
 	if !c.ValidModel(c.Model) {
 		c.Models = append([]string{c.Model}, c.Models...)
 	}
@@ -188,6 +194,9 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("models: %q listed twice", m)
 		}
 		models[m] = true
+	}
+	if !ModelRe.MatchString(c.SmallModel) {
+		return fmt.Errorf("small_model: %q is not a model alias", c.SmallModel)
 	}
 	if !ValidEffort(c.Effort) {
 		return fmt.Errorf("effort must be one of %q", Efforts)

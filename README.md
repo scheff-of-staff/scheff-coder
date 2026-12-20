@@ -61,7 +61,8 @@ uploads it to the sandbox as a git bundle: the sandbox never reaches
 GitHub, so a private repository works and no GitHub credential enters
 the sandbox. It mints a LiteLLM virtual key with the
 project's budget (`max_budget`; it expires 15 minutes after the time
-limit and is deleted when the run ends) and starts the run on the
+limit and is deleted when the run ends), allowing only the task's model
+and the engine's small model, and starts the run on the
 sandbox, which clones the bundle, removes the remote and runs the engine
 headless with a tool allowlist; the sandbox hands back a git bundle, the
 service applies it onto a fresh clone of the base branch (read-only
@@ -207,6 +208,7 @@ service cannot widen its own allowlist:
 | `model` | `coding-best` | the LiteLLM alias a new task uses |
 | `models` | `[model]` | the aliases a task may be switched to (`model` is always one); each starts with a letter or digit |
 | `effort` | none | a new task's effort: `low`, `medium`, `high`, `xhigh` or `max`; none leaves it to the engine's default |
+| `small_model` | `coding-fast` | the alias the engine calls for its own housekeeping; keep it equal to the sandbox's `SANDBOX_SMALL_MODEL`. A run's key allows it as well as the task's model |
 | `default_budget_usd`, `budget_ceiling_usd` | 5, 10 | a run's budget when the task names none, and the most a task may ask for |
 | `default_time_limit_min`, `max_time_limit_min` | 60, 120 | the same for the time limit |
 | `default_thread_budget_usd`, `thread_budget_ceiling_usd` | 20, 50 | a thread's budget when the task names none, and the most it may have (at least one run's; the ceiling at most 500) |
@@ -309,7 +311,7 @@ Environment (see [sandbox.example.env](sandbox.example.env)):
 | `SANDBOX_WORK` | `/work` | one folder per run: the clone, the engine's home, the bundle |
 | `SANDBOX_ENGINE_VERSION`, `SANDBOX_ENGINE_DIR` | `2.1.337`, `/engine` | the pinned engine (`@anthropic-ai/claude-code`), installed under the folder on the first start and whenever the pin changes; an empty pin uses `SANDBOX_ENGINE` (`claude`) from the PATH |
 | `SANDBOX_BASE_URL` | `http://litellm:4000` | the gateway |
-| `SANDBOX_SMALL_MODEL` | `coding-fast` | the alias for the engine's background calls |
+| `SANDBOX_SMALL_MODEL` | `coding-fast` | the alias for the engine's background calls; keep it equal to the settings' `small_model`, which the run's key allows |
 | `SANDBOX_PROXY`, `SANDBOX_NO_PROXY` | none; `litellm,scheff-coder,localhost,127.0.0.1` | the egress proxy for git, Go, npm and pip, and what bypasses it; no proxy is for local development only |
 | `SANDBOX_MAX_SOURCE_MB` | `1024` | the largest repository bundle the service may upload (1 to 8192) |
 | `SANDBOX_GIT_NAME`, `SANDBOX_GIT_EMAIL` | `scheff-coder[bot]` and its noreply address | the commit identity |
