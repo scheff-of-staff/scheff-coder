@@ -124,12 +124,13 @@ func TestRun_HappyPathEndsInReviewWithADraftPR(t *testing.T) {
 		!strings.Contains(body, "Added NEW.txt with a greeting.") || !strings.Contains(body, "`reader-undo`") || !strings.Contains(body, "1 checks passed") {
 		t.Errorf("pr = %v", pr)
 	}
-	// The key: one, with the budget, the model and a life past the time limit; deleted.
+	// The key: one, with the budget, the model (and the engine's small
+	// model) and a life past the time limit; deleted.
 	generated, deleted := rg.gw.snapshot()
 	if len(generated) != 1 || generated[0]["max_budget"] != 5.0 || generated[0]["duration"] != "75m" {
 		t.Fatalf("keys generated = %v", generated)
 	}
-	if models, _ := generated[0]["models"].([]any); len(models) != 1 || models[0] != "coding-best" {
+	if models, _ := generated[0]["models"].([]any); len(models) != 2 || models[0] != "coding-best" || models[1] != "coding-fast" {
 		t.Errorf("key models = %v", generated[0]["models"])
 	}
 	if len(deleted) != 1 || deleted[0] != "sk-run-x" {
