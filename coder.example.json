@@ -4,6 +4,7 @@
     {"name": "scheff-of-staff/scheff-of-staff", "base": "main", "check": ["make test", "make pii-scan"]}
   ],
   "model": "coding-best",
+  "models": ["coding-best", "coding-fast"],
   "default_budget_usd": 5,
   "budget_ceiling_usd": 10,
   "default_time_limit_min": 60,

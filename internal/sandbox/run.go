@@ -97,6 +97,7 @@ type Status struct {
 	Branch        string     `json:"branch"`
 	Title         string     `json:"title,omitempty"`
 	Model         string     `json:"model"`
+	Effort        string     `json:"effort,omitempty"`
 	MaxTurns      int        `json:"max_turns"`
 	TimeLimitMin  int        `json:"time_limit_min"`
 	BudgetUSD     float64    `json:"budget_usd"`
@@ -332,7 +333,7 @@ func (r *Run) set(f func()) {
 func (r *Run) status(now time.Time) Status {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	st := Status{Slug: r.spec.Slug, Repo: r.spec.Repo, Base: r.spec.Base, Branch: r.spec.Branch, Title: r.spec.Title, Model: r.spec.Model,
+	st := Status{Slug: r.spec.Slug, Repo: r.spec.Repo, Base: r.spec.Base, Branch: r.spec.Branch, Title: r.spec.Title, Model: r.spec.Model, Effort: r.spec.Effort,
 		MaxTurns: r.spec.MaxTurns, TimeLimitMin: r.spec.TimeLimitMin, BudgetUSD: r.spec.BudgetUSD, Check: append([]string(nil), r.spec.Check...),
 		PromptVersion: PromptVersion, State: r.state, StopReason: r.reason, Error: r.err, Started: r.started, BaseSHA: r.prepared.BaseSHA}
 	end := now
@@ -369,7 +370,7 @@ func (m *Manager) run(ctx context.Context, r *Run) {
 	defer r.cancel()
 	slug := r.spec.Slug
 	log := m.log().With("slug", slug, "repo", r.spec.Repo)
-	log.Info("sandbox.start", "base", r.spec.Base, "continue", r.spec.Continue, "thread_bytes", len(r.spec.Thread), "model", r.spec.Model,
+	log.Info("sandbox.start", "base", r.spec.Base, "continue", r.spec.Continue, "thread_bytes", len(r.spec.Thread), "model", r.spec.Model, "effort", r.spec.Effort,
 		"time_limit_min", r.spec.TimeLimitMin, "max_turns", r.spec.MaxTurns)
 	home := m.Work.HomeDir(slug)
 	gitEnv := GitEnv(m.Engine, home)

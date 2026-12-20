@@ -114,6 +114,10 @@ type task struct {
 	BlockedReason string  `json:"blocked_reason,omitempty"`
 	Commits       string  `json:"commits,omitempty"`
 	FilesChanged  string  `json:"files_changed,omitempty"`
+	// What the next run uses: the gateway alias and the engine's effort
+	// ("" for its default).
+	Model  string `json:"model"`
+	Effort string `json:"effort"`
 	// The thread: its budget (the effective one), runs so far, runs in a
 	// row without the operator, how the last run ended, the branch head,
 	// and since when it has been the operator's turn.
@@ -127,10 +131,15 @@ type task struct {
 }
 
 func (s Service) toTask(p *vaultfs.Project) task {
+	model := p.Model
+	if model == "" {
+		model = s.Config.Model
+	}
 	t := task{Slug: p.Slug, Title: p.Title, CodingStatus: p.Status, Status: p.FM["status"], Repo: p.Repo, Base: p.Base,
 		Branch: p.Branch, BudgetUSD: p.BudgetUSD, SpendUSD: p.SpendUSD, TimeLimitMin: p.TimeLimitMin, Created: p.FM["created"],
 		ApprovedAt: p.FM["approved_at"], Started: p.FM["started"], Finished: p.FM["finished"], PRURL: p.FM["pr_url"],
 		PRNumber: p.FM["pr_number"], BlockedReason: p.FM["blocked_reason"], Commits: p.FM["commits"], FilesChanged: p.FM["files_changed"],
+		Model: model, Effort: p.Effort,
 		ThreadBudgetUSD: s.Config.ThreadBudget(p.ThreadBudgetUSD), Runs: p.Runs, AutoRuns: p.AutoRuns, Outcome: p.FM["outcome"],
 		Head: p.FM["head"], YourTurn: vaultfs.YourTurn(p.Status)}
 	if t.YourTurn {
@@ -219,7 +228,7 @@ func (s Service) Register(mux *http.ServeMux) {
 			source = body.Source
 		}
 		err = s.Vault.Create(slug, vaultfs.NewProject{Title: title, Request: p.Prompt, Repo: p.Repo, Base: p.Base, Model: s.Config.Model,
-			Source: source, BudgetUSD: p.BudgetUSD, TimeLimitMin: p.TimeLimitMin, ThreadBudgetUSD: p.ThreadBudgetUSD})
+			Effort: s.Config.Effort, Source: source, BudgetUSD: p.BudgetUSD, TimeLimitMin: p.TimeLimitMin, ThreadBudgetUSD: p.ThreadBudgetUSD})
 		switch {
 		case errors.Is(err, vaultfs.ErrExists):
 			writeJSON(w, 409, map[string]string{"error": "a project with that slug exists", "slug": slug})

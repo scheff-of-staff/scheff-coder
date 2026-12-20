@@ -64,6 +64,7 @@ type Runner struct {
 // run is one project's state as the runner carries it.
 type run struct {
 	slug, runID, title, prompt, repo, base, branch, model string
+	effort                                                string
 	check, allow                                          []string
 	budget                                                float64
 	timeLimit                                             int
@@ -94,7 +95,7 @@ func (r *Runner) Run(ctx context.Context, slug string) error {
 	if p.Status != vaultfs.StatusApproved {
 		return fmt.Errorf("%s is %s, not approved", slug, p.Status)
 	}
-	x := &run{slug: slug, state: vaultfs.StatusApproved, title: p.Title, prompt: p.Request, repo: p.Repo, model: p.Model, started: r.now()}
+	x := &run{slug: slug, state: vaultfs.StatusApproved, title: p.Title, prompt: p.Request, repo: p.Repo, model: p.Model, effort: p.Effort, started: r.now()}
 	x.runID = x.started.UTC().Format("20060102T150405Z")
 	log := r.log().With("slug", slug, "run_id", x.runID)
 
@@ -113,6 +114,16 @@ func (r *Runner) Run(ctx context.Context, slug string) error {
 	x.branch = config.BranchFor(slug)
 	if x.model == "" {
 		x.model = r.Config.Model
+	}
+	if !r.Config.ValidModel(x.model) {
+		note := "model is not on the coder's list"
+		if config.ModelRe.MatchString(x.model) {
+			note += ": " + x.model
+		}
+		return r.fail(x, log, note)
+	}
+	if !config.ValidEffort(x.effort) {
+		return r.fail(x, log, "effort is not one of the engine's levels")
 	}
 	x.budget = clampF(p.BudgetUSD, r.Config.DefaultBudgetUSD, r.Config.BudgetCeilingUSD)
 	x.timeLimit = clampI(p.TimeLimitMin, r.Config.DefaultTimeLimitMin, r.Config.MaxTimeLimitMin)
@@ -158,7 +169,7 @@ func (r *Runner) Run(ctx context.Context, slug string) error {
 	// 2. The sandbox run: a thread's first run from the base, a later one
 	// from the pushed branch, with the thread so far.
 	spec := sandbox.RunSpec{Slug: slug, Repo: x.repo, Base: x.base, Branch: x.branch, Title: x.title, Prompt: x.prompt, Check: x.check, Allow: x.allow,
-		Key: key.Key, Model: x.model, MaxTurns: r.Config.MaxTurns, TimeLimitMin: x.timeLimit, BudgetUSD: keyBudget,
+		Key: key.Key, Model: x.model, Effort: x.effort, MaxTurns: r.Config.MaxTurns, TimeLimitMin: x.timeLimit, BudgetUSD: keyBudget,
 		Continue: x.continued, Thread: threadText}
 	if _, err := r.Sandbox.Start(ctx, spec); err != nil {
 		r.dropSource(ctx, slug, log)
