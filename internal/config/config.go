@@ -39,6 +39,13 @@ type Config struct {
 	// for the engine's own default (nothing sent).
 	Models []string `json:"models"`
 	Effort string   `json:"effort"`
+	// NewRepoOwner is the organisation every new project is created in
+	// (POST /projects); "" turns new projects off.
+	NewRepoOwner string `json:"new_repo_owner"`
+	// Created lists the repositories the service created itself
+	// (repos.json): the allowlist's second source, read behind the
+	// settings. Set by the service at start, never from the file.
+	Created func() []Repo `json:"-"`
 	// SmallModel is the alias the engine calls for its own housekeeping,
 	// the sandbox's SANDBOX_SMALL_MODEL; a run's key allows it too.
 	SmallModel          string   `json:"small_model"`
@@ -105,6 +112,9 @@ func (c *Config) ValidModel(m string) bool {
 }
 
 var RepoRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$`)
+
+// OwnerRe is a GitHub owner (organisation or account) name.
+var OwnerRe = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$`)
 
 // Load reads and validates the settings file.
 func Load(path string) (*Config, error) {
@@ -201,6 +211,9 @@ func (c *Config) Validate() error {
 	if !ValidEffort(c.Effort) {
 		return fmt.Errorf("effort must be one of %q", Efforts)
 	}
+	if c.NewRepoOwner != "" && !OwnerRe.MatchString(c.NewRepoOwner) {
+		return fmt.Errorf("new_repo_owner: %q is not a GitHub owner", c.NewRepoOwner)
+	}
 	seen := map[string]bool{}
 	for _, r := range c.Repos {
 		if !RepoRe.MatchString(r.Name) || strings.Contains(r.Name, "..") {
@@ -286,7 +299,41 @@ func (c *Config) Repo(name string) (Repo, bool) {
 			return r, true
 		}
 	}
+	if c.Created != nil {
+		for _, r := range c.Created() {
+			if r.Name == name {
+				return r, true
+			}
+		}
+	}
 	return Repo{}, false
+}
+
+// Listed is one allowed repository with where it came from: "settings"
+// (coder.json) or "created" (repos.json, a project the service made).
+type Listed struct {
+	Repo
+	Source string `json:"source"`
+}
+
+// AllRepos is the whole allowlist, settings first; a name in both
+// sources appears once, as the settings have it.
+func (c *Config) AllRepos() []Listed {
+	out := make([]Listed, 0, len(c.Repos))
+	seen := map[string]bool{}
+	for _, r := range c.Repos {
+		out = append(out, Listed{Repo: r, Source: "settings"})
+		seen[r.Name] = true
+	}
+	if c.Created != nil {
+		for _, r := range c.Created() {
+			if !seen[r.Name] {
+				out = append(out, Listed{Repo: r, Source: "created"})
+				seen[r.Name] = true
+			}
+		}
+	}
+	return out
 }
 
 // Proposal is a coding task as proposed (form or vault file), before

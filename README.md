@@ -12,7 +12,8 @@ Design: [scheff-of-staff/docs/coding-agent.md](https://github.com/scheff-of-staf
 **Status: C1 (service and sandbox) and the service side of C3a (the
 loop) built; 0.3.0 adds private repositories (the service fetches, the
 sandbox clones a bundle) and one GitHub App installed on several
-owners.**
+owners; 0.5.0 adds new projects (C7): the service creates a repository
+through a second GitHub App and puts it on the allowlist.**
 What exists: the coding project in the vault with its states, the
 repository allowlist and limits, the propose/approve API, the sandbox
 (below) and the run step: a LiteLLM key per run, the call to the
@@ -174,6 +175,56 @@ operator last wrote), `head` (the branch as last pushed),
 nothing outside the project's front matter, its `## Log` and
 `04_Projects/<slug>/coding/`; its code refuses any other path.
 
+## New project
+
+`POST /projects` makes a repository for a new idea and puts it on the
+allowlist, so the first task can be proposed on it at once. The request
+names the project (`name`, lower case, as GitHub spells it), a one-line
+`description` (the README's), the project's guide (`claude_md`, the
+operator's text, written as `CLAUDE.md`), a `stack` and, optionally, a
+first task (`first_task`, with `first_task_title`).
+
+The repository is created in one organisation, `new_repo_owner` in the
+settings, through the **maker App**: a second GitHub App with
+Administration and Contents read/write and Metadata read, installed on
+that organisation alone. The coding App (the one that runs tasks) never
+holds the administration permission; the maker App never holds pull
+requests, and the service refuses to start when both ids are the same
+App. The coding App must reach the organisation too (an installation in
+`CODER_GITHUB_INSTALLATIONS`, or the default one): a project it couldn't
+reach would fail at its first run, so that is the first check.
+
+The steps, in order, each answered in the result (`done`, `skipped`,
+`failed`, `pending`):
+
+| Step | Does |
+|---|---|
+| `reach` | the coding App has an installation on the owner |
+| `name` | the name is free, or the repository is one the service made earlier; a repository nobody recorded is `409` and is never touched |
+| `create` | a private, empty repository: issues on, wiki and projects off, head branches deleted on merge. The record in `repos.json` is written first, so a repository is never left unowned |
+| `files` | one commit each: `README.md`, `CLAUDE.md`, then the stack's files (`.gitignore`, a `Makefile` with a `check` target and a starter test, so the gate passes from day one). A file already there is left alone |
+| `protect` | `main` takes pull requests only, administrators included, no force pushes, no deletion: the same rule the hub's `make coder-repo` applies |
+| `list` | the repository is on the allowlist from now on, with the stack's `check` and `allow` |
+| `task` | the first task, if given, is proposed on it (it waits for Approve, as any task) |
+
+The call is resumable and never deletes: a step that fails is `502`
+with the steps so far, and the same request again picks up where it
+stopped. Nothing is ever created twice.
+
+Stacks (`GET /stacks`): `go` (`make check`: `gofmt`, `go vet`, `go
+test`), `node` (`npm test`, `node --test`), `python` (`make check`:
+`compileall`, `unittest`), `site` (static: `make check` looks for
+`index.html` and syntax-checks the scripts). Each names the commands
+the engine may run beyond the check.
+
+The repositories the service created live in `repos.json` on its data
+volume (`CODER_DATA`), the allowlist's **second source**: `GET /repos`
+lists both, with `source` `settings` or `created`. A created repository
+stays listed only while it is complete and in `new_repo_owner`; a
+record of another owner (after the setting changed) is kept and not
+listed, and the service says how many at start. The settings file still
+wins for a name in both.
+
 ## Configuration
 
 Environment (see [config.example.env](config.example.env)):
@@ -193,10 +244,16 @@ Environment (see [config.example.env](config.example.env)):
 | `CODER_GITHUB_APP_KEY` or `CODER_GITHUB_APP_KEY_FILE` | | the App's private key, PEM (newlines may be `\n`) or base64, or a file holding it |
 | `CODER_GITHUB_API`, `CODER_GIT_HOST` | `https://api.github.com`, `https://github.com` | where to talk to GitHub; the service fetches every clone (the sandbox's source, the clone it applies the bundle to) and pushes through `CODER_GIT_HOST` |
 | `CODER_WORK` | `/tmp/scheff-coder` | where bundles are applied before the push; emptied after every run |
+| `CODER_DATA` | `/data` | the service's own data: `repos.json`, the repositories it created. A volume; without the folder new projects are off and the service says so |
+| `CODER_MAKER_APP_ID`, `CODER_MAKER_INSTALLATION_ID` | | the maker App (Administration and Contents read/write, Metadata read) and its installation on the new-project organisation; a different App from `CODER_GITHUB_APP_ID`, or the service refuses to start |
+| `CODER_MAKER_APP_KEY` or `CODER_MAKER_APP_KEY_FILE` | | the maker App's private key, as the coding App's |
 
 The run step is on only when the gateway key, the sandbox token and the
-GitHub App (id, an installation, key) are all set. A key that is set but
-unreadable stops the service: a misconfiguration must not pass quietly.
+GitHub App (id, an installation, key) are all set. New projects are on
+when, besides, the maker App (id, installation, key), the data folder
+and the settings' `new_repo_owner` are; `/healthz` says which is off
+and why. A key that is set but unreadable stops the service: a
+misconfiguration must not pass quietly.
 
 Settings file (see [coder.example.json](coder.example.json)), rendered
 by the deploy from the hub's settings and mounted read-only, so the
@@ -205,6 +262,7 @@ service cannot widen its own allowlist:
 | Key | Default | Meaning |
 |---|---|---|
 | `repos[]` | none | allowed repositories (empty: the service starts and refuses every proposal): `name` (owner/repo), `base` (default `main`), `check` (the commands the engine may run and the sandbox runs last: the gate), `allow` (optional: more commands the engine may run while it works, each by prefix, such as `go test` for one package's tests; one line each, no `*`, never `git`; never the gate) |
+| `new_repo_owner` | none | the organisation (or account) every new project is created in; none turns `POST /projects` off |
 | `model` | `coding-best` | the LiteLLM alias a new task uses |
 | `models` | `[model]` | the aliases a task may be switched to (`model` is always one); each starts with a letter or digit |
 | `effort` | none | a new task's effort: `low`, `medium`, `high`, `xhigh` or `max`; none leaves it to the engine's default |
@@ -237,7 +295,10 @@ dashboard's). Answers are JSON.
 | `POST /stop` `{"slug"}` | asks the sandbox to stop a `preparing` or `working` run; `202`. The run ends as at a limit (`blocked: stopped`, its commits pushed). `409` when the sandbox has no such run yet or any more, `503` when runs are off |
 | `GET /tasks` | every coding project: slug, title, states, repository, branch, budget and spend, limits, timestamps, PR, blocked reason, and the thread's numbers (`thread_budget_usd`, `runs`, `auto_runs`, `outcome`, `head`, `your_turn`, `your_turn_since`), and the `model` and `effort` the next run uses; never the prompt |
 | `GET /tasks/{slug}` | one task: the same row, its `request` (the brief), its `thread` (each entry's time, who, run, outcome, numbers and text; an answer's numbers end with the model and effort it ran with), `choices` (`models` and `efforts`, for a form) and, while it runs, `live`: the sandbox's state, elapsed time, assistant turns, tool calls by tool, tool errors and denied calls, never the engine's words |
-| `GET /healthz` | `ok`, `version`, `running`, `pending`, `max_runs`, `model`, `repos`, `sandbox` (`unconfigured`, `unreachable`, or the sandbox's engine version and slots) |
+| `POST /projects` `{"name","description","claude_md","stack","first_task_title"?,"first_task"?}` | makes a repository in `new_repo_owner` through the maker App and puts it on the allowlist (see New project): `201` with the steps, `url`, `base` and the first task's `slug`; `400` on a bad request; `409` when a repository by that name exists and the service didn't make it; `502` when a step failed, with the steps (the same request again resumes); `503` when new projects are off |
+| `GET /repos` | the allowlist, both sources: `name`, `base`, `check`, `allow`, `source` (`settings` or `created`) |
+| `GET /stacks` | what a new project may be made of: `id`, `label`, `check`, `allow`, `note` |
+| `GET /healthz` | `ok`, `version`, `running`, `pending`, `max_runs`, `model`, `repos` (both sources), `sandbox` (`unconfigured`, `unreachable`, or the sandbox's engine version and slots), `projects` (`on`, or `off: ` and why) |
 
 Prompts are 20 to 4000 characters; a base branch is a plain branch name
 and never one of the agent's own (`coder/…`).
@@ -417,6 +478,17 @@ and travel to git as an environment-passed header, never on a command
 line or in a clone's config; errors from GitHub and the gateway are scrubbed of
 anything token-shaped before they are logged. Logs carry metadata only.
 
+New projects use a second App, so the administration permission (create
+a repository, protect a branch) never sits with the App that runs the
+engine's output, and a coding run can never widen the allowlist: the
+allowlist's second source is written by the service's own code path
+only, on a volume the sandbox cannot see. The maker App's tokens are
+minted per step with that step's permission alone (`metadata:read` to
+look, `administration:write` to create or protect, `contents:write` for
+one file), scoped to the one repository once it exists. The service
+calls no GitHub route that deletes anything, and a test pins the routes
+it may call.
+
 ## Layout
 
 ```
@@ -431,7 +503,9 @@ internal/sandbox/          the run: engine command line and environment, stream 
 internal/sandbox/sandboxtest/  a fake engine and a file:// repository fixture for tests
 internal/sandboxclient/    the service's client for the sandbox API
 internal/litellm/          virtual keys: generate, spend, delete
-internal/github/           the GitHub App: JWT, installation tokens (read, write), draft pull request, git auth header
+internal/github/           the GitHub App: JWT, installation tokens (read, write), draft pull request, git auth header; the maker App: create a repository, write a file, protect a branch
+internal/projects/         new projects: the stacks, repos.json (the allowlist's second source), the resumable create
+internal/projects/projectstest/  a fake GitHub pinned to the routes the maker may call
 internal/bundle/           fetch a branch into a bundle for the sandbox; apply the sandbox's bundle onto a fresh clone, check it (ancestry, deny paths, size), push coder/<slug>
 internal/runner/           one run end to end, and the summary it writes
 internal/egress/           the CONNECT proxy: allowlist, public-address check, tunnel, counters

@@ -194,12 +194,25 @@ func (a *App) token(ctx context.Context, repo string, perms map[string]string) (
 	if err != nil {
 		return Token{}, err
 	}
+	_, name, _ := strings.Cut(repo, "/")
+	return a.mint(ctx, inst, []string{name}, perms)
+}
+
+// mint asks installation inst for a token with perms, limited to repos
+// (names without the owner) when given; a token for a repository that
+// doesn't exist yet can't be limited.
+func (a *App) mint(ctx context.Context, inst string, repos []string, perms map[string]string) (Token, error) {
+	if inst == "" {
+		return Token{}, errors.New("github app: an installation is required")
+	}
 	jwt, err := a.JWT()
 	if err != nil {
 		return Token{}, err
 	}
-	_, name, _ := strings.Cut(repo, "/")
-	body := map[string]any{"repositories": []string{name}, "permissions": perms}
+	body := map[string]any{"permissions": perms}
+	if len(repos) > 0 {
+		body["repositories"] = repos
+	}
 	var out struct {
 		Token     string    `json:"token"`
 		ExpiresAt time.Time `json:"expires_at"`
@@ -287,22 +300,28 @@ func AuthHeader(token string) string {
 }
 
 func (a *App) do(ctx context.Context, auth, method, path string, body, out any, secrets []string) error {
-	raw, err := json.Marshal(body)
-	if err != nil {
-		return err
+	var reader io.Reader = http.NoBody
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		reader = bytes.NewReader(raw)
 	}
 	base := a.BaseURL
 	if base == "" {
 		base = "https://api.github.com"
 	}
-	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(base, "/")+path, bytes.NewReader(raw))
+	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(base, "/")+path, reader)
 	if err != nil {
 		return fmt.Errorf("%w: %s %s: %v", ErrGitHub, method, path, scrub(err.Error(), secrets))
 	}
 	req.Header.Set("Authorization", auth)
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	req.Header.Set("Content-Type", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	ua := a.UserAgent
 	if ua == "" {
 		ua = "scheff-coder"
