@@ -6,7 +6,8 @@
 //	POST /projects  {"name","description","claude_md","stack",…}  a new repository, on the allowlist
 //	GET  /repos     the allowlist, both sources
 //	GET  /stacks    what a new project may be made of
-//	GET  /healthz   liveness, version, slots, queue, the sandbox, new projects
+//	POST /validate  {"kind","text","model"?}      a text read for intent toward the agent
+//	GET  /healthz   liveness, version, slots, queue, the sandbox, new projects, the check
 //
 // Env-only configuration (config.example.env); the repository allowlist
 // and the limits come from coder.json (coder.example.json), and the
@@ -34,6 +35,7 @@ import (
 	"time"
 
 	"github.com/scheff-of-staff/scheff-coder/internal/api"
+	"github.com/scheff-of-staff/scheff-coder/internal/check"
 	"github.com/scheff-of-staff/scheff-coder/internal/config"
 	"github.com/scheff-of-staff/scheff-coder/internal/github"
 	"github.com/scheff-of-staff/scheff-coder/internal/litellm"
@@ -101,7 +103,11 @@ func main() {
 	sandboxState := func() string { return "unconfigured" }
 	var stopRun func(context.Context, string) error
 	var liveRun func(context.Context, string) (sandbox.Status, error)
-	run, why := buildRunner(v, cfg, logger)
+	// One gateway client for the runs and the text check: the check needs
+	// the key alone, so it works on a deploy with runs still off.
+	gateway := &litellm.Client{BaseURL: env("CODER_LITELLM_URL", "http://litellm:4000"), Key: os.Getenv("CODER_LITELLM_KEY")}
+	checker, checksOff := buildChecker(cfg, gateway, logger)
+	run, why := buildRunner(v, cfg, gateway, logger)
 	var creator *projects.Creator
 	projectsOff := "runs are off"
 	if run == nil {
@@ -129,6 +135,11 @@ func main() {
 	} else {
 		logger.Info("coder.projects_on", "owner", cfg.NewRepoOwner, "maker_app", creator.Maker.App.ID, "created", len(store.Repos()))
 	}
+	if checker == nil {
+		logger.Warn("coder.checks_off", "reason", checksOff)
+	} else {
+		logger.Info("coder.checks_on", "model", cfg.CheckModel)
+	}
 
 	dashTok, dwhy := api.DashboardToken(token, os.Getenv("CODER_DASHBOARD_TOKEN"))
 	if dwhy != "" {
@@ -149,6 +160,8 @@ func main() {
 
 		Projects:    creator,
 		ProjectsOff: projectsOff,
+		Check:       checker,
+		ChecksOff:   checksOff,
 	}.Register(mux)
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -160,7 +173,7 @@ func main() {
 		ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second}
 	go func() {
 		logger.Info("coder.listen", "addr", srv.Addr, "version", version, "vault", vaultPath, "config", cfgPath,
-			"repos", len(cfg.AllRepos()), "model", cfg.Model, "max_runs", cfg.MaxRuns, "runs", run != nil, "projects", creator != nil)
+			"repos", len(cfg.AllRepos()), "model", cfg.Model, "max_runs", cfg.MaxRuns, "runs", run != nil, "projects", creator != nil, "checks", checker != nil)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("coder.serve", "err", err.Error())
 			os.Exit(1)
@@ -179,8 +192,8 @@ func main() {
 // buildRunner wires the run step from the environment, or says why runs
 // stay off. A setting that is present but wrong (an unreadable key) is a
 // misconfiguration and stops the service: that must not pass quietly.
-func buildRunner(v *vaultfs.Vault, cfg *config.Config, logger *slog.Logger) (*runner.Runner, string) {
-	gwKey := os.Getenv("CODER_LITELLM_KEY")
+func buildRunner(v *vaultfs.Vault, cfg *config.Config, gateway *litellm.Client, logger *slog.Logger) (*runner.Runner, string) {
+	gwKey := gateway.Key
 	sbxToken := os.Getenv("CODER_SANDBOX_TOKEN")
 	appID, instID := env("CODER_GITHUB_APP_ID", ""), env("CODER_GITHUB_INSTALLATION_ID", "")
 	installs, err := github.ParseInstallations(os.Getenv("CODER_GITHUB_INSTALLATIONS"))
@@ -229,7 +242,7 @@ func buildRunner(v *vaultfs.Vault, cfg *config.Config, logger *slog.Logger) (*ru
 	return &runner.Runner{
 		Vault:     v,
 		Config:    cfg,
-		LiteLLM:   &litellm.Client{BaseURL: env("CODER_LITELLM_URL", "http://litellm:4000"), Key: gwKey},
+		LiteLLM:   gateway,
 		Sandbox:   &sandboxclient.Client{BaseURL: env("CODER_SANDBOX_URL", "http://scheff-coder-sandbox:8081"), Token: sbxToken},
 		GitHub:    app,
 		Work:      env("CODER_WORK", "/tmp/scheff-coder"),
@@ -238,6 +251,17 @@ func buildRunner(v *vaultfs.Vault, cfg *config.Config, logger *slog.Logger) (*ru
 		SpendWait: time.Minute,
 		Logger:    logger,
 	}, ""
+}
+
+// buildChecker wires the model half of POST /validate, or says why it
+// stays off. It needs the gateway key alone: the rules need nothing,
+// and a deploy without the sandbox or the GitHub App yet still gets
+// the model's reading.
+func buildChecker(cfg *config.Config, gateway *litellm.Client, logger *slog.Logger) (*check.Model, string) {
+	if gateway.Key == "" {
+		return nil, "CODER_LITELLM_KEY is not set; the rules still run"
+	}
+	return &check.Model{Gateway: gateway, Alias: cfg.CheckModel, Logger: logger}, ""
 }
 
 // loadKey parses a GitHub App's private key from its text or its file.

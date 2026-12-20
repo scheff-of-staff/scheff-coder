@@ -48,7 +48,10 @@ type Config struct {
 	Created func() []Repo `json:"-"`
 	// SmallModel is the alias the engine calls for its own housekeeping,
 	// the sandbox's SANDBOX_SMALL_MODEL; a run's key allows it too.
-	SmallModel          string   `json:"small_model"`
+	SmallModel string `json:"small_model"`
+	// CheckModel is the alias POST /validate asks to read a text for
+	// intent toward the agent; the small model unless set.
+	CheckModel          string   `json:"check_model"`
 	DefaultBudgetUSD    float64  `json:"default_budget_usd"`
 	BudgetCeilingUSD    float64  `json:"budget_ceiling_usd"`
 	DefaultTimeLimitMin int      `json:"default_time_limit_min"`
@@ -149,6 +152,9 @@ func (c *Config) defaults() {
 	if c.SmallModel == "" {
 		c.SmallModel = "coding-fast"
 	}
+	if c.CheckModel == "" {
+		c.CheckModel = c.SmallModel
+	}
 	if !c.ValidModel(c.Model) {
 		c.Models = append([]string{c.Model}, c.Models...)
 	}
@@ -207,6 +213,9 @@ func (c *Config) Validate() error {
 	}
 	if !ModelRe.MatchString(c.SmallModel) {
 		return fmt.Errorf("small_model: %q is not a model alias", c.SmallModel)
+	}
+	if !ModelRe.MatchString(c.CheckModel) {
+		return fmt.Errorf("check_model: %q is not a model alias", c.CheckModel)
 	}
 	if !ValidEffort(c.Effort) {
 		return fmt.Errorf("effort must be one of %q", Efforts)

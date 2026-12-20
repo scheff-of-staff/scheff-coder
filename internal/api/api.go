@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/scheff-of-staff/scheff-coder/internal/check"
 	"github.com/scheff-of-staff/scheff-coder/internal/config"
 	"github.com/scheff-of-staff/scheff-coder/internal/projects"
 	"github.com/scheff-of-staff/scheff-coder/internal/sandbox"
@@ -51,6 +52,10 @@ type Service struct {
 	// App isn't configured, and ProjectsOff says why.
 	Projects    *projects.Creator
 	ProjectsOff string
+	// Check is the model half of POST /validate; nil when the gateway key
+	// isn't set, and ChecksOff says why. The rules run regardless.
+	Check     *check.Model
+	ChecksOff string
 }
 
 // DashboardToken returns the dashboard's token to accept, or "" and the
@@ -189,8 +194,13 @@ func (s Service) Register(mux *http.ServeMux) {
 		if s.Projects == nil {
 			projectsState = "off: " + s.projectsOff()
 		}
+		checksState := "on"
+		if s.Check == nil {
+			checksState = "off: " + s.checksOff()
+		}
 		writeJSON(w, 200, map[string]any{"ok": true, "version": s.Version, "running": running, "pending": pending,
-			"max_runs": s.Config.MaxRuns, "model": s.Config.Model, "repos": len(s.Config.AllRepos()), "sandbox": sandbox, "projects": projectsState})
+			"max_runs": s.Config.MaxRuns, "model": s.Config.Model, "repos": len(s.Config.AllRepos()), "sandbox": sandbox, "projects": projectsState,
+			"checks": checksState})
 	})
 
 	mux.HandleFunc("POST /propose", func(w http.ResponseWriter, r *http.Request) {
@@ -325,4 +335,5 @@ func (s Service) Register(mux *http.ServeMux) {
 
 	s.registerThread(mux)
 	s.registerProjects(mux)
+	s.registerCheck(mux)
 }
