@@ -7,6 +7,8 @@
 //	GET  /repos     the allowlist, both sources
 //	GET  /stacks    what a new project may be made of
 //	POST /validate  {"kind","text","model"?}      a text read for intent toward the agent
+//	GET  /maker     the maker App as configured (ids, owner; never the key)
+//	POST /maker/check                            GitHub confirms the maker App's key and installation
 //	GET  /healthz   liveness, version, slots, queue, the sandbox, new projects, the check
 //
 // Env-only configuration (config.example.env); the repository allowlist

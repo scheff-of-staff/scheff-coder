@@ -336,4 +336,5 @@ func (s Service) Register(mux *http.ServeMux) {
 	s.registerThread(mux)
 	s.registerProjects(mux)
 	s.registerCheck(mux)
+	s.registerMaker(mux)
 }

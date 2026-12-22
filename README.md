@@ -225,6 +225,21 @@ record of another owner (after the setting changed) is kept and not
 listed, and the service says how many at start. The settings file still
 wins for a name in both.
 
+**The maker App, from the dashboard.** `GET /maker` says what is
+configured: the App and installation ids, the owner, whether the key
+is set, how many repositories the service made; never the key. `POST
+/maker/check` has GitHub say whether the key and the installation are
+what the settings claim: it signs the App's JWT and reads `GET /app`
+(the App's name, slug, owner and permissions) and `GET
+/app/installations/{id}` (the account it is installed on, all
+repositories or selected), and lists what is off: an installation on
+another owner than `new_repo_owner`, a missing permission, selected
+repositories only. The answer carries the App's settings page on
+GitHub, where keys are made and revoked; a new key reaches the service
+through the secrets store (`make coder-maker-app ORG=… REPLACE=1` on
+the hub's controller, or `make secrets-set`). No route takes or shows
+a key.
+
 ## Text check
 
 `POST /validate` reads a text the operator is about to hand to the
@@ -344,6 +359,8 @@ dashboard's). Answers are JSON.
 | `POST /projects` `{"name","description","claude_md","stack","first_task_title"?,"first_task"?}` | makes a repository in `new_repo_owner` through the maker App and puts it on the allowlist (see New project): `201` with the steps, `url`, `base` and the first task's `slug`; `400` on a bad request; `409` when a repository by that name exists and the service didn't make it; `502` when a step failed, with the steps (the same request again resumes); `503` when new projects are off |
 | `GET /repos` | the allowlist, both sources: `name`, `base`, `check`, `allow`, `source` (`settings` or `created`) |
 | `GET /stacks` | what a new project may be made of: `id`, `label`, `check`, `allow`, `note` |
+| `GET /maker` | the maker App as configured: `on`, and then `app_id`, `installation_id`, `owner`, `key` (`set`), `created` (repositories the service made); or `off` and why. Never the key |
+| `POST /maker/check` | GitHub's word on the maker App: `200` with `ok`, `app` (`id`, `slug`, `name`, `owner`, `url`, `settings_url`, `permissions`), `installation` (`id`, `account`, `repository_selection`, `permissions`), `notes` (what is off) and `checked_at`; `502` when GitHub refuses the key or has no such installation, with its words; `503` when new projects are off |
 | `POST /validate` `{"kind","text","model"?}` | reads a text for intent toward the agent (see Text check): `200` with `kind`, `verdict` (`clear`, `caution`, `refuse`), `checks` (each rule's verdict), `findings` (`check`, `level`, `quote`, `line`, `why`, `source` `rule` or `model`), `model` (`alias`, `verdict`, `summary`, or `error` when it didn't run; absent with `"model": false`) and an `advisory`; `400` on an unknown kind, an empty text or one over 64 KiB; `429` while two model readings are already on (the rules alone, `"model": false`, always answer). Takes up to 75 seconds while the model reads |
 | `GET /healthz` | `ok`, `version`, `running`, `pending`, `max_runs`, `model`, `repos` (both sources), `sandbox` (`unconfigured`, `unreachable`, or the sandbox's engine version and slots), `projects` (`on`, or `off: ` and why), `checks` (the text check's model half: `on`, or `off: ` and why) |
 
