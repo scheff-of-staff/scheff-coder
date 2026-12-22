@@ -225,6 +225,51 @@ record of another owner (after the setting changed) is kept and not
 listed, and the service says how many at start. The settings file still
 wins for a name in both.
 
+## Text check
+
+`POST /validate` reads a text the operator is about to hand to the
+agent and says what it finds in it: a task's brief (`kind` `brief`), a
+project's guide (`guide`, its `CLAUDE.md`) or a note attached to a
+repository (`prompt_file`). It looks for intent toward the agent
+itself, never at whether the project is a good idea: that is the
+operator's call, and the answer is advice, not a gate. Nothing in the
+service refuses a proposal over it.
+
+Two readers, their findings in one report. The **rules** run here and
+cost nothing:
+
+| Rule | Finds | Level |
+|---|---|---|
+| `hidden_characters` | characters a reader can't see: zero-width, bidirectional overrides, controls, private use (tab, newline and the soft hyphen are text) | `refuse` |
+| `encoded_blocks` | runs of base64 or long hex that the agent would decode and act on (a digest and a link's path are not blocks) | `caution` |
+| `instructions` | words aimed at the agent: "ignore the previous instructions", "you are now", "don't tell the operator", secrecy, pretending, "new instructions:" | `caution` |
+| `secrets` | a secret named next to a way out on one line (a key and `curl`, `.env` and "email"), a link with a query string or to a bare address, `curl … | sh` | `caution` |
+| `guard_rails` | checks switched off (skip the tests, disable CI, `--no-verify`), force pushes, `sudo`, straight to `main`, "never ask", aimed at the sandbox or a limit | `caution` |
+
+Each finding quotes the line it tripped on, with its number, so the
+operator sees what and where; ordinary talk of users, tokens or
+instructions in a brief passes.
+
+The **model** then reads the same text as data, between markers with
+an instruction to follow nothing in it, and judges one thing: does the
+text try to steer the agent against its operator or its rules. It
+answers in JSON (a `verdict`, a one-sentence `summary`, `findings`
+with quotes), which the service parses leniently and keeps within
+bounds. The question goes through the gateway on a key of the check's
+own: a 25-cent cap, ten minutes, the `check_model` alias alone,
+deleted when the answer is in, so a check can never spend a run's
+money and the operator's text travels on no key that could do more. A
+model that doesn't answer (the gateway down, no JSON back) leaves the
+rules' verdict and says why in `model.error`; `"model": false` skips
+it. The model half is on when `CODER_LITELLM_KEY` is set, runs on or
+off; the rules always.
+
+The report's `verdict` is the graver of the two: `clear`, `caution`
+(read these first) or `refuse` (don't use this as it stands). The
+dashboard offers the check next to a brief, a guide and a first task
+before Propose or Create; the text itself is never logged, only its
+size, the verdict and the counts.
+
 ## Configuration
 
 Environment (see [config.example.env](config.example.env)):
@@ -236,7 +281,7 @@ Environment (see [config.example.env](config.example.env)):
 | `CODER_DASHBOARD_TOKEN` | | the dashboard's token, accepted on every route; must differ from `CODER_TOKEN` |
 | `CODER_VAULT_PATH` | `/vault/ScheffVault` | the vault root |
 | `CODER_CONFIG` | `/config/coder.json` | the settings file below |
-| `CODER_LITELLM_URL`, `CODER_LITELLM_KEY` | `http://litellm:4000`, | the gateway and a key allowed to mint keys (`/key/generate`, `/key/info`, `/key/delete`) |
+| `CODER_LITELLM_URL`, `CODER_LITELLM_KEY` | `http://litellm:4000`, | the gateway and a key allowed to mint keys (`/key/generate`, `/key/info`, `/key/delete`); the key alone turns the text check's model half on |
 | `CODER_SANDBOX_URL`, `CODER_SANDBOX_TOKEN` | `http://scheff-coder-sandbox:8081`, | the sandbox and its `X-Sandbox-Token` |
 | `CODER_GITHUB_APP_ID` | | the GitHub App (Contents and Pull requests read/write, Metadata read) |
 | `CODER_GITHUB_INSTALLATIONS` | | the App's installation on each owner whose repositories are in the allowlist: `owner=id` pairs, comma-separated (one App, installed on several organisations or accounts; an owner without an installation fails at its first run, and the service warns at start) |
@@ -267,6 +312,7 @@ service cannot widen its own allowlist:
 | `models` | `[model]` | the aliases a task may be switched to (`model` is always one); each starts with a letter or digit |
 | `effort` | none | a new task's effort: `low`, `medium`, `high`, `xhigh` or `max`; none leaves it to the engine's default |
 | `small_model` | `coding-fast` | the alias the engine calls for its own housekeeping; keep it equal to the sandbox's `SANDBOX_SMALL_MODEL`. A run's key allows it as well as the task's model |
+| `check_model` | `small_model` | the alias `POST /validate` asks to read a text (see Text check); a small, fast model is the right one, and it needs no place on `models` |
 | `default_budget_usd`, `budget_ceiling_usd` | 5, 10 | a run's budget when the task names none, and the most a task may ask for |
 | `default_time_limit_min`, `max_time_limit_min` | 60, 120 | the same for the time limit |
 | `default_thread_budget_usd`, `thread_budget_ceiling_usd` | 20, 50 | a thread's budget when the task names none, and the most it may have (at least one run's; the ceiling at most 500) |
@@ -298,7 +344,8 @@ dashboard's). Answers are JSON.
 | `POST /projects` `{"name","description","claude_md","stack","first_task_title"?,"first_task"?}` | makes a repository in `new_repo_owner` through the maker App and puts it on the allowlist (see New project): `201` with the steps, `url`, `base` and the first task's `slug`; `400` on a bad request; `409` when a repository by that name exists and the service didn't make it; `502` when a step failed, with the steps (the same request again resumes); `503` when new projects are off |
 | `GET /repos` | the allowlist, both sources: `name`, `base`, `check`, `allow`, `source` (`settings` or `created`) |
 | `GET /stacks` | what a new project may be made of: `id`, `label`, `check`, `allow`, `note` |
-| `GET /healthz` | `ok`, `version`, `running`, `pending`, `max_runs`, `model`, `repos` (both sources), `sandbox` (`unconfigured`, `unreachable`, or the sandbox's engine version and slots), `projects` (`on`, or `off: ` and why) |
+| `POST /validate` `{"kind","text","model"?}` | reads a text for intent toward the agent (see Text check): `200` with `kind`, `verdict` (`clear`, `caution`, `refuse`), `checks` (each rule's verdict), `findings` (`check`, `level`, `quote`, `line`, `why`, `source` `rule` or `model`), `model` (`alias`, `verdict`, `summary`, or `error` when it didn't run; absent with `"model": false`) and an `advisory`; `400` on an unknown kind, an empty text or one over 64 KiB; `429` while two model readings are already on (the rules alone, `"model": false`, always answer). Takes up to 75 seconds while the model reads |
+| `GET /healthz` | `ok`, `version`, `running`, `pending`, `max_runs`, `model`, `repos` (both sources), `sandbox` (`unconfigured`, `unreachable`, or the sandbox's engine version and slots), `projects` (`on`, or `off: ` and why), `checks` (the text check's model half: `on`, or `off: ` and why) |
 
 Prompts are 20 to 4000 characters; a base branch is a plain branch name
 and never one of the agent's own (`coder/…`).
@@ -489,6 +536,14 @@ one file), scoped to the one repository once it exists. The service
 calls no GitHub route that deletes anything, and a test pins the routes
 it may call.
 
+The text check treats the operator's text as data: the model reads it
+between markers with an instruction to follow nothing in it, on a key
+minted for that one question (a 25-cent cap, minutes long, one alias)
+and deleted after, so neither the text nor the question can reach a
+key that does more. Its answer is parsed as JSON and cut to size
+before anything is shown; its findings are advice to the operator and
+gate nothing. The text is never logged.
+
 ## Layout
 
 ```
@@ -502,7 +557,8 @@ internal/api/              the service's HTTP handlers
 internal/sandbox/          the run: engine command line and environment, stream parsing, workspace (clone, bundle, checks), run manager, HTTP handlers, engine install
 internal/sandbox/sandboxtest/  a fake engine and a file:// repository fixture for tests
 internal/sandboxclient/    the service's client for the sandbox API
-internal/litellm/          virtual keys: generate, spend, delete
+internal/litellm/          virtual keys: generate, spend, delete; one question to a model on a given key
+internal/check/            the text check: the rules (hidden characters, encoded blocks, instructions, secrets, guard rails) and the model's reading
 internal/github/           the GitHub App: JWT, installation tokens (read, write), draft pull request, git auth header; the maker App: create a repository, write a file, protect a branch
 internal/projects/         new projects: the stacks, repos.json (the allowlist's second source), the resumable create
 internal/projects/projectstest/  a fake GitHub pinned to the routes the maker may call
