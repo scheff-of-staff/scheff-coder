@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/scheff-of-staff/scheff-coder/internal/config"
+	"github.com/scheff-of-staff/scheff-coder/internal/projects"
 	"github.com/scheff-of-staff/scheff-coder/internal/sandbox"
 	"github.com/scheff-of-staff/scheff-coder/internal/vaultfs"
 )
@@ -46,6 +47,10 @@ type Service struct {
 	Stop func(ctx context.Context, slug string) error
 	Live func(ctx context.Context, slug string) (sandbox.Status, error)
 	Now  func() time.Time
+	// Projects creates repositories (POST /projects); nil when the maker
+	// App isn't configured, and ProjectsOff says why.
+	Projects    *projects.Creator
+	ProjectsOff string
 }
 
 // DashboardToken returns the dashboard's token to accept, or "" and the
@@ -180,8 +185,12 @@ func (s Service) Register(mux *http.ServeMux) {
 		if s.Sandbox != nil {
 			sandbox = s.Sandbox()
 		}
+		projectsState := "on"
+		if s.Projects == nil {
+			projectsState = "off: " + s.projectsOff()
+		}
 		writeJSON(w, 200, map[string]any{"ok": true, "version": s.Version, "running": running, "pending": pending,
-			"max_runs": s.Config.MaxRuns, "model": s.Config.Model, "repos": len(s.Config.Repos), "sandbox": sandbox})
+			"max_runs": s.Config.MaxRuns, "model": s.Config.Model, "repos": len(s.Config.AllRepos()), "sandbox": sandbox, "projects": projectsState})
 	})
 
 	mux.HandleFunc("POST /propose", func(w http.ResponseWriter, r *http.Request) {
@@ -315,4 +324,5 @@ func (s Service) Register(mux *http.ServeMux) {
 	})
 
 	s.registerThread(mux)
+	s.registerProjects(mux)
 }

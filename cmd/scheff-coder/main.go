@@ -3,18 +3,24 @@
 //	POST /propose   {"title","repo","prompt",…}  a coding task, in `proposed`
 //	POST /approve   {"slug"}                     proposed → approved; runs when a slot is free
 //	GET  /tasks     every coding project with its state
-//	GET  /healthz   liveness, version, slots, queue, the sandbox
+//	POST /projects  {"name","description","claude_md","stack",…}  a new repository, on the allowlist
+//	GET  /repos     the allowlist, both sources
+//	GET  /stacks    what a new project may be made of
+//	GET  /healthz   liveness, version, slots, queue, the sandbox, new projects
 //
 // Env-only configuration (config.example.env); the repository allowlist
-// and the limits come from coder.json (coder.example.json). Runs are on
-// when the gateway, the sandbox and the GitHub App are configured;
-// without them the service still takes proposals and approvals and says
-// so in its log and on /healthz. Logs are JSON and carry metadata only —
-// slugs, states, counts, spend — never prompts, diffs or model output.
+// and the limits come from coder.json (coder.example.json), and the
+// repositories the service created from repos.json on its data volume.
+// Runs are on when the gateway, the sandbox and the GitHub App are
+// configured; new projects when the maker App is too. Without them the
+// service still takes proposals and approvals and says so in its log and
+// on /healthz. Logs are JSON and carry metadata only — slugs, states,
+// counts, spend — never prompts, diffs or model output.
 package main
 
 import (
 	"context"
+	"crypto/rsa"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +28,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -30,6 +37,7 @@ import (
 	"github.com/scheff-of-staff/scheff-coder/internal/config"
 	"github.com/scheff-of-staff/scheff-coder/internal/github"
 	"github.com/scheff-of-staff/scheff-coder/internal/litellm"
+	"github.com/scheff-of-staff/scheff-coder/internal/projects"
 	"github.com/scheff-of-staff/scheff-coder/internal/queue"
 	"github.com/scheff-of-staff/scheff-coder/internal/runner"
 	"github.com/scheff-of-staff/scheff-coder/internal/sandbox"
@@ -68,8 +76,9 @@ func main() {
 		logger.Error("settings rejected", "path", cfgPath, "err", err.Error())
 		os.Exit(2)
 	}
-	if len(cfg.Repos) == 0 {
-		logger.Warn("coder.no_repos", "reason", "the allowlist is empty: every proposal is refused until a repository is added")
+	store := openStore(cfg, logger)
+	if len(cfg.AllRepos()) == 0 {
+		logger.Warn("coder.no_repos", "reason", "the allowlist is empty: every proposal is refused until a repository is added or a project is created")
 	}
 
 	v := vaultfs.New(vaultPath)
@@ -93,9 +102,12 @@ func main() {
 	var stopRun func(context.Context, string) error
 	var liveRun func(context.Context, string) (sandbox.Status, error)
 	run, why := buildRunner(v, cfg, logger)
+	var creator *projects.Creator
+	projectsOff := "runs are off"
 	if run == nil {
 		logger.Warn("coder.runs_off", "reason", why)
 	} else {
+		creator, projectsOff = buildCreator(cfg, store, run.GitHub, logger)
 		q := queue.New(v, run, cfg.MaxRuns, time.Minute, logger)
 		go q.Run(ctx)
 		enqueue, state = q.Enqueue, q.State
@@ -111,6 +123,11 @@ func main() {
 		}
 		logger.Info("coder.runs_on", "sandbox", run.Sandbox.BaseURL, "gateway", run.LiteLLM.BaseURL, "github_app", run.GitHub.ID,
 			"installations", len(run.GitHub.Installations), "default_installation", run.GitHub.InstallationID != "", "max_runs", cfg.MaxRuns, "work", run.Work)
+	}
+	if creator == nil {
+		logger.Warn("coder.projects_off", "reason", projectsOff)
+	} else {
+		logger.Info("coder.projects_on", "owner", cfg.NewRepoOwner, "maker_app", creator.Maker.App.ID, "created", len(store.Repos()))
 	}
 
 	dashTok, dwhy := api.DashboardToken(token, os.Getenv("CODER_DASHBOARD_TOKEN"))
@@ -129,6 +146,9 @@ func main() {
 		Sandbox: sandboxState,
 		Stop:    stopRun,
 		Live:    liveRun,
+
+		Projects:    creator,
+		ProjectsOff: projectsOff,
 	}.Register(mux)
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -140,7 +160,7 @@ func main() {
 		ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second}
 	go func() {
 		logger.Info("coder.listen", "addr", srv.Addr, "version", version, "vault", vaultPath, "config", cfgPath,
-			"repos", len(cfg.Repos), "model", cfg.Model, "max_runs", cfg.MaxRuns, "runs", run != nil)
+			"repos", len(cfg.AllRepos()), "model", cfg.Model, "max_runs", cfg.MaxRuns, "runs", run != nil, "projects", creator != nil)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("coder.serve", "err", err.Error())
 			os.Exit(1)
@@ -191,19 +211,7 @@ func buildRunner(v *vaultfs.Vault, cfg *config.Config, logger *slog.Logger) (*ru
 	if len(missing) > 0 {
 		return nil, "missing " + strings.Join(missing, ", ") + "; proposals and approvals are taken, nothing runs"
 	}
-	if keyText == "" {
-		b, err := os.ReadFile(keyFile)
-		if err != nil {
-			logger.Error("github app key file", "path", keyFile, "err", err.Error())
-			os.Exit(2)
-		}
-		keyText = string(b)
-	}
-	key, err := github.ParseKey(keyText)
-	if err != nil {
-		logger.Error("github app key rejected", "err", err.Error())
-		os.Exit(2)
-	}
+	key := loadKey("github app key", keyText, keyFile, logger)
 	app := &github.App{ID: appID, Installations: installs, InstallationID: instID, Key: key, BaseURL: env("CODER_GITHUB_API", ""), UserAgent: "scheff-coder/" + version}
 	// A repository whose owner has no installation fails at its first run;
 	// say so now.
@@ -229,5 +237,91 @@ func buildRunner(v *vaultfs.Vault, cfg *config.Config, logger *slog.Logger) (*ru
 		CloneHost: env("CODER_GIT_HOST", "https://github.com"),
 		SpendWait: time.Minute,
 		Logger:    logger,
+	}, ""
+}
+
+// loadKey parses a GitHub App's private key from its text or its file.
+// A key that is set but unreadable stops the service.
+func loadKey(what, text, file string, logger *slog.Logger) *rsa.PrivateKey {
+	if text == "" {
+		b, err := os.ReadFile(file)
+		if err != nil {
+			logger.Error(what+" file", "path", file, "err", err.Error())
+			os.Exit(2)
+		}
+		text = string(b)
+	}
+	key, err := github.ParseKey(text)
+	if err != nil {
+		logger.Error(what+" rejected", "err", err.Error())
+		os.Exit(2)
+	}
+	return key
+}
+
+// openStore reads repos.json from the data folder: the repositories the
+// service created, the allowlist's second source. No folder means the
+// deploy mounted no volume: new projects stay off and the service says
+// so. A file that doesn't parse stops the service.
+func openStore(cfg *config.Config, logger *slog.Logger) *projects.Store {
+	dataDir := env("CODER_DATA", "/data")
+	if st, err := os.Stat(dataDir); err != nil || !st.IsDir() {
+		logger.Warn("coder.no_data_dir", "path", dataDir, "reason", "no data folder: new projects are off and no created repository is listed")
+		return nil
+	}
+	store, err := projects.Open(filepath.Join(dataDir, "repos.json"), cfg.NewRepoOwner)
+	if err != nil {
+		logger.Error("repos.json rejected", "err", err.Error())
+		os.Exit(2)
+	}
+	cfg.Created = store.Repos
+	if n, listed := len(store.Records()), len(store.Repos()); n > listed {
+		// Half-made projects, or projects of an owner that isn't the
+		// new-project owner any more (they are kept, not listed).
+		logger.Warn("coder.created_unlisted", "records", n, "listed", listed, "owner", cfg.NewRepoOwner)
+	}
+	return store
+}
+
+// buildCreator wires POST /projects from the environment, or says why
+// new projects stay off. The maker App is a second GitHub App, with the
+// administration permission the coding App must never hold.
+func buildCreator(cfg *config.Config, store *projects.Store, coding *github.App, logger *slog.Logger) (*projects.Creator, string) {
+	appID, instID := env("CODER_MAKER_APP_ID", ""), env("CODER_MAKER_INSTALLATION_ID", "")
+	keyText, keyFile := os.Getenv("CODER_MAKER_APP_KEY"), env("CODER_MAKER_APP_KEY_FILE", "")
+	var missing []string
+	for _, c := range []struct{ name, value string }{{"CODER_MAKER_APP_ID", appID}, {"CODER_MAKER_INSTALLATION_ID", instID}} {
+		if c.value == "" {
+			missing = append(missing, c.name)
+		}
+	}
+	if keyText == "" && keyFile == "" {
+		missing = append(missing, "CODER_MAKER_APP_KEY (or CODER_MAKER_APP_KEY_FILE)")
+	}
+	switch {
+	case len(missing) == 3:
+		return nil, "the maker App is not configured"
+	case len(missing) > 0:
+		return nil, "missing " + strings.Join(missing, ", ")
+	case store == nil:
+		return nil, "no data folder (CODER_DATA)"
+	case cfg.NewRepoOwner == "":
+		return nil, "new_repo_owner is not set in the settings"
+	}
+	if appID == coding.ID {
+		logger.Error("the maker App must be a second App", "reason", "CODER_MAKER_APP_ID equals CODER_GITHUB_APP_ID: the coding App must not hold the administration permission")
+		os.Exit(2)
+	}
+	key := loadKey("maker app key", keyText, keyFile, logger)
+	app := &github.App{ID: appID, InstallationID: instID, Key: key, BaseURL: env("CODER_GITHUB_API", ""), UserAgent: "scheff-coder/" + version}
+	return &projects.Creator{
+		Maker: &github.Maker{App: app, Owner: cfg.NewRepoOwner},
+		Store: store,
+		// A new project is run by the coding App; it must reach the owner.
+		Reach: func(owner string) error {
+			_, err := coding.InstallationFor(owner + "/new-project")
+			return err
+		},
+		Logger: logger,
 	}, ""
 }

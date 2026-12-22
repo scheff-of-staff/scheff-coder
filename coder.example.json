@@ -3,6 +3,7 @@
     {"name": "scheff-of-staff/scheff-reader", "base": "main", "check": ["make check"], "allow": ["go test", "go build", "go vet"]},
     {"name": "scheff-of-staff/scheff-of-staff", "base": "main", "check": ["make test", "make pii-scan"]}
   ],
+  "new_repo_owner": "your-org",
   "model": "coding-best",
   "models": ["coding-best", "coding-fast"],
   "default_budget_usd": 5,
