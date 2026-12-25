@@ -19,8 +19,10 @@ import (
 const createTimeout = 90 * time.Second
 
 // maxProjectBody is the largest New project request: the guide (16 KiB)
-// and the first task, with room to spare.
-const maxProjectBody = 96 << 10
+// and the project brief (64 KiB) with every character escaped in up to
+// six bytes (Go's encoder writes "<" as \u003c), 480 KiB, then the first
+// task and the rest.
+const maxProjectBody = 512 << 10
 
 // registerProjects adds the New project routes: the allowlist, the
 // stacks, and creating a repository.
@@ -54,7 +56,7 @@ func (s Service) registerProjects(mux *http.ServeMux) {
 		}
 		var req projects.Request
 		if err := decode(w, r, maxProjectBody, &req); err != nil {
-			writeJSON(w, 400, map[string]string{"error": "body must be JSON with name, description, claude_md, stack and optionally first_task_title, first_task"})
+			writeJSON(w, 400, map[string]string{"error": "body must be JSON with name, description, claude_md, stack and optionally first_task_title, first_task, project_brief"})
 			return
 		}
 		// The server's write timeout is sized for quick answers; this one
