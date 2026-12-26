@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strconv"
 )
 
 // AppInfo is what GET /app says about the App whose JWT asks: the one
@@ -42,6 +43,22 @@ type InstallationInfo struct {
 	} `json:"account"`
 	RepositorySelection string            `json:"repository_selection"` // all | selected
 	Permissions         map[string]string `json:"permissions"`
+}
+
+// SettingsURL is where the installation's repositories are chosen:
+// GitHub's page for it, under the organisation or the account it is on.
+func (i InstallationInfo) SettingsURL() string {
+	if i.ID == 0 {
+		return ""
+	}
+	id := strconv.FormatInt(i.ID, 10)
+	if i.Account.Type != "Organization" {
+		return "https://github.com/settings/installations/" + id
+	}
+	if i.Account.Login == "" {
+		return ""
+	}
+	return "https://github.com/organizations/" + i.Account.Login + "/settings/installations/" + id
 }
 
 // Identity asks GitHub who the App is, with its JWT.

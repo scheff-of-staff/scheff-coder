@@ -14,7 +14,10 @@ loop) built; 0.3.0 adds private repositories (the service fetches, the
 sandbox clones a bundle) and one GitHub App installed on several
 owners; 0.5.0 adds new projects (C7): the service creates a repository
 through a second GitHub App and puts it on the allowlist; 0.6.0 lets a
-new project carry the operator's longer brief as `docs/brief.md`.**
+new project carry the operator's longer brief as `docs/brief.md`; 0.6.1
+makes a new project only where the coding App covers every repository
+of the organisation, and says so in words when a repository is outside
+its installation.**
 What exists: the coding project in the vault with its states, the
 repository allowlist and limits, the propose/approve API, the sandbox
 (below) and the run step: a LiteLLM key per run, the call to the
@@ -123,7 +126,7 @@ What ends a run and where the project lands:
 | `done`, a check failed | `blocked: tests`: pushed, no new PR |
 | the budget or the time ran out, the engine hit its turn cap, or the run was stopped | `blocked: budget` / `time` / `turns` / `stopped`: pushed when there were commits |
 | a commit touches a deny path or the diff is too large | `blocked: unsafe`: nothing pushed |
-| the gateway, the sandbox or GitHub failed on the service's side | `failed`, with the step in the Log; a branch already pushed stays |
+| the gateway, the sandbox or GitHub failed on the service's side | `failed`, with the step in the Log; a branch already pushed stays. A repository outside the coding App's installation (GitHub refuses the token) is said in words, with what to change on GitHub; GitHub's own answer is in the service's log |
 
 A run interrupted by a service restart is marked `failed` when the
 service starts again (a project in `preparing`, `working` or `pushing`
@@ -194,16 +197,24 @@ Administration and Contents read/write and Metadata read, installed on
 that organisation alone. The coding App (the one that runs tasks) never
 holds the administration permission; the maker App never holds pull
 requests, and the service refuses to start when both ids are the same
-App. The coding App must reach the organisation too (an installation in
-`CODER_GITHUB_INSTALLATIONS`, or the default one): a project it couldn't
-reach would fail at its first run, so that is the first check.
+App. The coding App must reach the organisation too, and a repository
+made a moment from now is in no hand-picked list: its installation there
+(the one `CODER_GITHUB_INSTALLATIONS` names for the organisation, or the
+default one) must be on **All repositories**. A project it couldn't
+reach would fail at its first run, so that is the first check. The
+service asks GitHub with the coding App's JWT (`GET
+/app/installations/{id}`: the account, all repositories or selected),
+mints no token for it, and never edits an installation's repository
+list: when the installation is on selected repositories the step fails
+with the address of GitHub's page for it, where the operator sets
+Repository access to All repositories, and nothing is created.
 
 The steps, in order, each answered in the result (`done`, `skipped`,
 `failed`, `pending`):
 
 | Step | Does |
 |---|---|
-| `reach` | the coding App has an installation on the owner |
+| `reach` | the coding App's installation is the owner's own and covers all of its repositories (GitHub is asked) |
 | `name` | the name is free, or the repository is one the service made earlier; a repository nobody recorded is `409` and is never touched |
 | `create` | a private, empty repository: issues on, wiki and projects off, head branches deleted on merge. The record in `repos.json` is written first, so a repository is never left unowned |
 | `files` | one commit each: `README.md`, `CLAUDE.md`, `docs/brief.md` when there is a brief, then the stack's files (`.gitignore`, a `Makefile` with a `check` target and a starter test, so the gate passes from day one). A file already there is left alone |
@@ -238,11 +249,14 @@ what the settings claim: it signs the App's JWT and reads `GET /app`
 /app/installations/{id}` (the account it is installed on, all
 repositories or selected), and lists what is off: an installation on
 another owner than `new_repo_owner`, a missing permission, selected
-repositories only. The answer carries the App's settings page on
-GitHub, where keys are made and revoked; a new key reaches the service
-through the secrets store (`make coder-maker-app ORG=… REPLACE=1` on
-the hub's controller, or `make secrets-set`). No route takes or shows
-a key.
+repositories only. It ends with New project's first check, so a setup
+that would stop there shows before a project is tried: a note when the
+coding App's installation on the owner is someone else's or on selected
+repositories, with the page to change it on. The answer carries the
+maker App's settings page on GitHub, where keys are made and revoked; a
+new key reaches the service through the secrets store (`make
+coder-maker-app ORG=… REPLACE=1` on the hub's controller, or `make
+secrets-set`). No route takes or shows a key.
 
 ## Text check
 
@@ -303,7 +317,7 @@ Environment (see [config.example.env](config.example.env)):
 | `CODER_LITELLM_URL`, `CODER_LITELLM_KEY` | `http://litellm:4000`, | the gateway and a key allowed to mint keys (`/key/generate`, `/key/info`, `/key/delete`); the key alone turns the text check's model half on |
 | `CODER_SANDBOX_URL`, `CODER_SANDBOX_TOKEN` | `http://scheff-coder-sandbox:8081`, | the sandbox and its `X-Sandbox-Token` |
 | `CODER_GITHUB_APP_ID` | | the GitHub App (Contents and Pull requests read/write, Metadata read) |
-| `CODER_GITHUB_INSTALLATIONS` | | the App's installation on each owner whose repositories are in the allowlist: `owner=id` pairs, comma-separated (one App, installed on several organisations or accounts; an owner without an installation fails at its first run, and the service warns at start) |
+| `CODER_GITHUB_INSTALLATIONS` | | the App's installation on each owner whose repositories are in the allowlist: `owner=id` pairs, comma-separated (one App, installed on several organisations or accounts; an owner without an installation fails at its first run, and the service warns at start). The installation on `new_repo_owner` must be on All repositories, or New project refuses |
 | `CODER_GITHUB_INSTALLATION_ID` | | the installation for an owner not in `CODER_GITHUB_INSTALLATIONS` (a single-owner setup needs only this) |
 | `CODER_GITHUB_APP_KEY` or `CODER_GITHUB_APP_KEY_FILE` | | the App's private key, PEM (newlines may be `\n`) or base64, or a file holding it |
 | `CODER_GITHUB_API`, `CODER_GIT_HOST` | `https://api.github.com`, `https://github.com` | where to talk to GitHub; the service fetches every clone (the sandbox's source, the clone it applies the bundle to) and pushes through `CODER_GIT_HOST` |
@@ -364,7 +378,7 @@ dashboard's). Answers are JSON.
 | `GET /repos` | the allowlist, both sources: `name`, `base`, `check`, `allow`, `source` (`settings` or `created`) |
 | `GET /stacks` | what a new project may be made of: `id`, `label`, `check`, `allow`, `note` |
 | `GET /maker` | the maker App as configured: `on`, and then `app_id`, `installation_id`, `owner`, `key` (`set`), `created` (repositories the service made); or `off` and why. Never the key |
-| `POST /maker/check` | GitHub's word on the maker App: `200` with `ok`, `app` (`id`, `slug`, `name`, `owner`, `url`, `settings_url`, `permissions`), `installation` (`id`, `account`, `repository_selection`, `permissions`), `notes` (what is off) and `checked_at`; `502` when GitHub refuses the key or has no such installation, with its words; `503` when new projects are off |
+| `POST /maker/check` | GitHub's word on the maker App: `200` with `ok`, `app` (`id`, `slug`, `name`, `owner`, `url`, `settings_url`, `permissions`), `installation` (`id`, `account`, `repository_selection`, `permissions`), `notes` (what is off, the coding App's reach of a new project included) and `checked_at`; `502` when GitHub refuses the key or has no such installation, with its words; `503` when new projects are off |
 | `POST /validate` `{"kind","text","model"?}` | reads a text for intent toward the agent (see Text check): `200` with `kind`, `verdict` (`clear`, `caution`, `refuse`), `checks` (each rule's verdict), `findings` (`check`, `level`, `quote`, `line`, `why`, `source` `rule` or `model`), `model` (`alias`, `verdict`, `summary`, or `error` when it didn't run; absent with `"model": false`) and an `advisory`; `400` on an unknown kind, an empty text or one over 64 KiB; `429` while two model readings are already on (the rules alone, `"model": false`, always answer). Takes up to 75 seconds while the model reads |
 | `GET /healthz` | `ok`, `version`, `running`, `pending`, `max_runs`, `model`, `repos` (both sources), `sandbox` (`unconfigured`, `unreachable`, or the sandbox's engine version and slots), `projects` (`on`, or `off: ` and why), `checks` (the text check's model half: `on`, or `off: ` and why) |
 

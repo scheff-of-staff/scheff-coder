@@ -156,7 +156,7 @@ func (r *Runner) Run(ctx context.Context, slug string) error {
 		return err
 	}
 	if err := r.source(ctx, x, log); err != nil {
-		return r.fail(x, log, err.Error())
+		return r.fail(x, log, tokenNote(log, x.repo, err, err.Error()))
 	}
 	key, err := r.LiteLLM.Generate(ctx, litellm.KeySpec{Alias: "coder-" + slug + "-" + x.runID, BudgetUSD: keyBudget,
 		Duration: strconv.Itoa(x.timeLimit+keyLifeMarginMin) + "m", Models: keyModels(x.model, r.Config.SmallModel), Metadata: map[string]string{"slug": slug, "purpose": "scheff-coder"}})
@@ -211,7 +211,7 @@ func (r *Runner) Run(ctx context.Context, slug string) error {
 		defer os.Remove(dst)
 		rtok, err := r.GitHub.ReadToken(ctx, x.repo)
 		if err != nil {
-			return r.fail(x, log, "github read token: "+err.Error())
+			return r.fail(x, log, tokenNote(log, x.repo, err, "github read token: "+err.Error()))
 		}
 		applied, err := bundle.Apply(ctx, bundle.Opts{Dir: filepath.Join(r.Work, slug+"-"+x.runID), CloneURL: r.cloneURL(x.repo),
 			Base: x.base, Branch: x.branch, Bundle: dst, Env: r.GitEnv, Continue: x.continued, AuthHeader: github.AuthHeader(rtok.Value)})
@@ -238,7 +238,7 @@ func (r *Runner) Run(ctx context.Context, slug string) error {
 		}
 		tok, err := r.GitHub.InstallationToken(ctx, x.repo)
 		if err != nil {
-			return r.fail(x, log, "github token: "+err.Error())
+			return r.fail(x, log, tokenNote(log, x.repo, err, "github token: "+err.Error()))
 		}
 		if err := rec.applied.Push(ctx, r.pushURL(x.repo), github.AuthHeader(tok.Value)); err != nil {
 			return r.fail(x, log, "push: "+err.Error())
@@ -555,6 +555,19 @@ func (r *Runner) transition(x *run, to string, fields map[string]string, note st
 	}
 	x.state = to
 	return nil
+}
+
+// tokenNote is a failure's line in the Log: plain as it stands, unless
+// GitHub refused a token because the repository is outside the coding
+// App's installation. Its 422 for that says little to the operator, so
+// the Log says what is wrong and what to do, and GitHub's own answer goes
+// to the service's log.
+func tokenNote(log *slog.Logger, repo string, err error, plain string) string {
+	if !github.OutsideInstallation(err) {
+		return plain
+	}
+	log.Warn("coder.outside_installation", "err", err.Error())
+	return "the coding App isn't installed on " + repo + ": on GitHub, add the repository to the App's installation or switch it to All repositories, then reply to run again"
 }
 
 // fail records a failure of the service's own and returns nil, so the

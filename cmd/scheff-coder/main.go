@@ -8,7 +8,7 @@
 //	GET  /stacks    what a new project may be made of
 //	POST /validate  {"kind","text","model"?}      a text read for intent toward the agent
 //	GET  /maker     the maker App as configured (ids, owner; never the key)
-//	POST /maker/check                            GitHub confirms the maker App's key and installation
+//	POST /maker/check                            GitHub confirms the maker App's key and installation, and the coding App's reach
 //	GET  /healthz   liveness, version, slots, queue, the sandbox, new projects, the check
 //
 // Env-only configuration (config.example.env); the repository allowlist
@@ -52,6 +52,11 @@ import (
 // version is set at build time: -ldflags "-X main.version=…" (Makefile
 // VERSION, passed through the Dockerfile). A plain go build says "dev".
 var version = "dev"
+
+// reachTimeout bounds the one GitHub call of a reach check (see
+// projects.Reach). Short: the setup page's check adds it to the 20 s the
+// maker App's own calls may take, and the dashboard waits 30 s.
+const reachTimeout = 5 * time.Second
 
 func env(k, def string) string {
 	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
@@ -343,11 +348,9 @@ func buildCreator(cfg *config.Config, store *projects.Store, coding *github.App,
 	return &projects.Creator{
 		Maker: &github.Maker{App: app, Owner: cfg.NewRepoOwner},
 		Store: store,
-		// A new project is run by the coding App; it must reach the owner.
-		Reach: func(owner string) error {
-			_, err := coding.InstallationFor(owner + "/new-project")
-			return err
-		},
+		// A new project is run by the coding App: its installation on the
+		// owner must cover every repository there, a new one included.
+		Reach:  projects.Reach(coding, reachTimeout),
 		Logger: logger,
 	}, ""
 }
