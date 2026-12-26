@@ -116,9 +116,9 @@ type Propose func(ctx context.Context, repo, title, prompt string) (string, erro
 type Creator struct {
 	Maker *github.Maker
 	Store *Store
-	// Reach says whether the coding App (the one that runs tasks) can
-	// reach repositories of owner; a project it can't reach would fail
-	// at its first run.
+	// Reach says whether the coding App (the one that runs tasks) could
+	// reach a repository made on owner now; a project it can't reach
+	// would fail at its first run. See Reach in reach.go.
 	Reach  func(owner string) error
 	Now    func() time.Time
 	Logger *slog.Logger
@@ -149,15 +149,24 @@ func (r *run) step(name, state, note string) {
 	r.c.log().Info("coder.project_step", "repo", r.res.Repo, "step", name, "state", state)
 }
 
+// fail stops at a step. note is the step's, in words for the operator;
+// err is the cause in the words of whoever refused, nil when the note is
+// the whole of it.
 func (r *run) fail(name, note string, err error) (Result, error) {
 	r.step(name, "failed", note)
-	r.c.log().Error("coder.project_failed", "repo", r.res.Repo, "step", name, "err", err.Error())
+	said := name + ": " + note
+	cause := note
+	if err != nil {
+		cause = err.Error()
+		said += ": " + cause
+	}
+	r.c.log().Error("coder.project_failed", "repo", r.res.Repo, "step", name, "err", cause)
 	for _, n := range StepNames {
 		if !r.has(n) {
 			r.res.Steps = append(r.res.Steps, Step{Name: n, State: "pending"})
 		}
 	}
-	return r.res, fmt.Errorf("%w %s: %s: %v", ErrStep, name, note, err)
+	return r.res, fmt.Errorf("%w %s", ErrStep, said)
 }
 
 func (r *run) has(name string) bool {
@@ -189,7 +198,7 @@ func (c *Creator) Create(ctx context.Context, req Request, propose Propose) (Res
 
 	// 1. reach: the coding App must be able to run on the new project.
 	if err := c.Reach(owner); err != nil {
-		return r.fail("reach", "the coding App can't reach "+owner+"; install it there first", err)
+		return r.fail("reach", ReachNote(owner, err), reachCause(err))
 	}
 	r.step("reach", "done", "the coding App reaches "+owner)
 

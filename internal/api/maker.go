@@ -5,16 +5,20 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/scheff-of-staff/scheff-coder/internal/projects"
 )
 
 // The maker App, for the dashboard's setup page: what is configured
 // (ids and the owner, never the key) and, on request, GitHub's word
-// that the key and the installation are what the settings say. The key
-// itself is managed where it lives: made and revoked on GitHub's App
-// page, carried to the server's secrets store by `make coder-maker-app`.
-// No route here takes or shows a key.
+// that the key and the installation are what the settings say, and that
+// the coding App could run a project made there. The key itself is
+// managed where it lives: made and revoked on GitHub's App page, carried
+// to the server's secrets store by `make coder-maker-app`. No route here
+// takes or shows a key.
 
-// makerCheckTimeout bounds the two GitHub calls.
+// makerCheckTimeout bounds the maker App's two GitHub calls; the coding
+// App's reach check that follows brings its own bound.
 const makerCheckTimeout = 20 * time.Second
 
 // registerMaker adds GET /maker and POST /maker/check.
@@ -76,6 +80,13 @@ func (s Service) registerMaker(mux *http.ServeMux) {
 		}
 		if inst.RepositorySelection != "all" {
 			notes = append(notes, "installed on selected repositories only: a repository it creates may be outside them")
+		}
+		// The coding App runs what this App creates, so whether it could
+		// reach a new project belongs in the same answer: the question
+		// Create's first step asks.
+		if err := s.Projects.Reach(m.Owner); err != nil {
+			s.logger().Warn("coder.maker_check", "step", "coding app", "err", err.Error())
+			notes = append(notes, projects.ReachNote(m.Owner, err))
 		}
 		if notes == nil {
 			notes = []string{}

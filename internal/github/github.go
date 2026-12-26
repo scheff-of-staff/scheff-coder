@@ -277,6 +277,17 @@ func (e *statusError) Error() string {
 
 func (e *statusError) Unwrap() error { return ErrGitHub }
 
+// OutsideInstallation reports whether err is GitHub refusing a token
+// because a repository it was asked for is outside the App's
+// installation (or doesn't exist): a 422 that says so only in words. The
+// usual cause is an installation on selected repositories that was never
+// given this one.
+func OutsideInstallation(err error) bool {
+	var se *statusError
+	return errors.As(err, &se) && se.code == http.StatusUnprocessableEntity &&
+		strings.Contains(strings.ToLower(se.answer), "not accessible to the parent installation")
+}
+
 // Comment adds a comment to a pull request: a later run's summary on the
 // thread's draft. The installation token's pull-requests permission
 // covers it.
