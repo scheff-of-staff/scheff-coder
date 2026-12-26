@@ -24,10 +24,14 @@ type Request struct {
 	// waits for Approve). The title defaults to "<name>: first task".
 	FirstTaskTitle string `json:"first_task_title"`
 	FirstTask      string `json:"first_task"`
+	// An optional project brief: the operator's longer spec for the whole
+	// project, committed as docs/brief.md beside the guide.
+	ProjectBrief string `json:"project_brief"`
 }
 
 const (
 	maxGuide       = 16 << 10
+	maxBrief       = 64 << 10
 	maxDescription = 200
 	maxTitle       = 200
 )
@@ -50,6 +54,7 @@ func (r *Request) Validate() error {
 	r.ClaudeMD = strings.TrimRight(r.ClaudeMD, " \t\r\n")
 	r.FirstTaskTitle = strings.Join(strings.Fields(r.FirstTaskTitle), " ")
 	r.FirstTask = strings.TrimSpace(r.FirstTask)
+	r.ProjectBrief = strings.TrimRight(r.ProjectBrief, " \t\r\n")
 	switch {
 	case !github.NameRe.MatchString(r.Name):
 		return fmt.Errorf("%w: name is 1 to 100 lower-case letters, digits and hyphens, starting with a letter or digit", ErrRequest)
@@ -61,6 +66,10 @@ func (r *Request) Validate() error {
 		return fmt.Errorf("%w: text must be UTF-8 without NUL", ErrRequest)
 	case utf8.RuneCountInString(r.FirstTaskTitle) > maxTitle:
 		return fmt.Errorf("%w: first_task_title is up to %d characters", ErrRequest, maxTitle)
+	case len(r.ProjectBrief) > maxBrief:
+		return fmt.Errorf("%w: project_brief is up to %d bytes", ErrRequest, maxBrief)
+	case !utf8.ValidString(r.ProjectBrief) || strings.ContainsRune(r.ProjectBrief, 0):
+		return fmt.Errorf("%w: project_brief must be UTF-8 without NUL", ErrRequest)
 	}
 	if _, ok := StackByID(r.Stack); !ok {
 		return fmt.Errorf("%w: stack is one of go, node, python, site", ErrRequest)
@@ -221,11 +230,15 @@ func (c *Creator) Create(ctx context.Context, req Request, propose Propose) (Res
 		r.step("create", "done", "private, empty, at "+made.URL)
 	}
 
-	// 3. files: README first (it starts the branch), the guide, then the
-	// stack's files. Each is one commit; one already there is left alone.
+	// 3. files: README first (it starts the branch), the guide, the brief
+	// when there is one, then the stack's files. Each is one commit; one
+	// already there is left alone.
 	files := []File{
 		{"README.md", readme(req.Name, req.Description), "Add README"},
 		{"CLAUDE.md", req.ClaudeMD + "\n", "Add CLAUDE.md, the project's guide"},
+	}
+	if req.ProjectBrief != "" {
+		files = append(files, File{"docs/brief.md", req.ProjectBrief + "\n", "Add docs/brief.md, the project's brief"})
 	}
 	files = append(files, stack.Files(req.Name)...)
 	written, present := 0, 0

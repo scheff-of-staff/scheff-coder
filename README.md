@@ -13,7 +13,8 @@ Design: [scheff-of-staff/docs/coding-agent.md](https://github.com/scheff-of-staf
 loop) built; 0.3.0 adds private repositories (the service fetches, the
 sandbox clones a bundle) and one GitHub App installed on several
 owners; 0.5.0 adds new projects (C7): the service creates a repository
-through a second GitHub App and puts it on the allowlist.**
+through a second GitHub App and puts it on the allowlist; 0.6.0 lets a
+new project carry the operator's longer brief as `docs/brief.md`.**
 What exists: the coding project in the vault with its states, the
 repository allowlist and limits, the propose/approve API, the sandbox
 (below) and the run step: a LiteLLM key per run, the call to the
@@ -182,7 +183,10 @@ allowlist, so the first task can be proposed on it at once. The request
 names the project (`name`, lower case, as GitHub spells it), a one-line
 `description` (the README's), the project's guide (`claude_md`, the
 operator's text, written as `CLAUDE.md`), a `stack` and, optionally, a
-first task (`first_task`, with `first_task_title`).
+first task (`first_task`, with `first_task_title`) and a project brief
+(`project_brief`: the operator's longer spec for the whole project, up
+to 64 KiB of UTF-8, written as `docs/brief.md` so every run can read
+it; the guide is what points the agent at it).
 
 The repository is created in one organisation, `new_repo_owner` in the
 settings, through the **maker App**: a second GitHub App with
@@ -202,7 +206,7 @@ The steps, in order, each answered in the result (`done`, `skipped`,
 | `reach` | the coding App has an installation on the owner |
 | `name` | the name is free, or the repository is one the service made earlier; a repository nobody recorded is `409` and is never touched |
 | `create` | a private, empty repository: issues on, wiki and projects off, head branches deleted on merge. The record in `repos.json` is written first, so a repository is never left unowned |
-| `files` | one commit each: `README.md`, `CLAUDE.md`, then the stack's files (`.gitignore`, a `Makefile` with a `check` target and a starter test, so the gate passes from day one). A file already there is left alone |
+| `files` | one commit each: `README.md`, `CLAUDE.md`, `docs/brief.md` when there is a brief, then the stack's files (`.gitignore`, a `Makefile` with a `check` target and a starter test, so the gate passes from day one). A file already there is left alone |
 | `protect` | `main` takes pull requests only, administrators included, no force pushes, no deletion: the same rule the hub's `make coder-repo` applies |
 | `list` | the repository is on the allowlist from now on, with the stack's `check` and `allow` |
 | `task` | the first task, if given, is proposed on it (it waits for Approve, as any task) |
@@ -356,7 +360,7 @@ dashboard's). Answers are JSON.
 | `POST /stop` `{"slug"}` | asks the sandbox to stop a `preparing` or `working` run; `202`. The run ends as at a limit (`blocked: stopped`, its commits pushed). `409` when the sandbox has no such run yet or any more, `503` when runs are off |
 | `GET /tasks` | every coding project: slug, title, states, repository, branch, budget and spend, limits, timestamps, PR, blocked reason, and the thread's numbers (`thread_budget_usd`, `runs`, `auto_runs`, `outcome`, `head`, `your_turn`, `your_turn_since`), and the `model` and `effort` the next run uses; never the prompt |
 | `GET /tasks/{slug}` | one task: the same row, its `request` (the brief), its `thread` (each entry's time, who, run, outcome, numbers and text; an answer's numbers end with the model and effort it ran with), `choices` (`models` and `efforts`, for a form) and, while it runs, `live`: the sandbox's state, elapsed time, assistant turns, tool calls by tool, tool errors and denied calls, never the engine's words |
-| `POST /projects` `{"name","description","claude_md","stack","first_task_title"?,"first_task"?}` | makes a repository in `new_repo_owner` through the maker App and puts it on the allowlist (see New project): `201` with the steps, `url`, `base` and the first task's `slug`; `400` on a bad request; `409` when a repository by that name exists and the service didn't make it; `502` when a step failed, with the steps (the same request again resumes); `503` when new projects are off |
+| `POST /projects` `{"name","description","claude_md","stack","first_task_title"?,"first_task"?,"project_brief"?}` | makes a repository in `new_repo_owner` through the maker App and puts it on the allowlist (see New project): `201` with the steps, `url`, `base` and the first task's `slug`; `400` on a bad request; `409` when a repository by that name exists and the service didn't make it; `502` when a step failed, with the steps (the same request again resumes); `503` when new projects are off |
 | `GET /repos` | the allowlist, both sources: `name`, `base`, `check`, `allow`, `source` (`settings` or `created`) |
 | `GET /stacks` | what a new project may be made of: `id`, `label`, `check`, `allow`, `note` |
 | `GET /maker` | the maker App as configured: `on`, and then `app_id`, `installation_id`, `owner`, `key` (`set`), `created` (repositories the service made); or `off` and why. Never the key |
