@@ -16,6 +16,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/scheff-of-staff/scheff-coder/internal/usage"
 )
 
 // ErrGateway wraps every answer that is not what was asked for.
@@ -35,6 +37,9 @@ type KeySpec struct {
 	Duration  string // LiteLLM's form: "75m", "2h"
 	Models    []string
 	Metadata  map[string]string
+	// Tags are the run's usage labels, stored in the key's metadata: the
+	// gateway adds a key's metadata tags to every call made with it.
+	Tags []string
 }
 
 var durationRe = regexp.MustCompile(`^[0-9]+(s|m|h|d)$`)
@@ -50,6 +55,11 @@ func (s KeySpec) Validate() error {
 		return errors.New("key models: at least one")
 	case !durationRe.MatchString(s.Duration):
 		return errors.New("key duration: a number and s, m, h or d")
+	}
+	for _, t := range s.Tags {
+		if !usage.ValidTag(t) {
+			return fmt.Errorf("key tags: %q is not a usage tag", t)
+		}
 	}
 	return nil
 }
@@ -67,8 +77,15 @@ func (c *Client) Generate(ctx context.Context, spec KeySpec) (Key, error) {
 		return Key{}, err
 	}
 	body := map[string]any{"max_budget": spec.BudgetUSD, "duration": spec.Duration, "models": spec.Models, "key_alias": spec.Alias}
-	if len(spec.Metadata) > 0 {
-		body["metadata"] = spec.Metadata
+	if len(spec.Metadata) > 0 || len(spec.Tags) > 0 {
+		meta := make(map[string]any, len(spec.Metadata)+1)
+		for k, v := range spec.Metadata {
+			meta[k] = v
+		}
+		if len(spec.Tags) > 0 {
+			meta["tags"] = spec.Tags
+		}
+		body["metadata"] = meta
 	}
 	var out struct {
 		Key string `json:"key"`

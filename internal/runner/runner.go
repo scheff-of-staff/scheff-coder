@@ -27,6 +27,7 @@ import (
 	"github.com/scheff-of-staff/scheff-coder/internal/sandbox"
 	"github.com/scheff-of-staff/scheff-coder/internal/sandboxclient"
 	"github.com/scheff-of-staff/scheff-coder/internal/thread"
+	"github.com/scheff-of-staff/scheff-coder/internal/usage"
 	"github.com/scheff-of-staff/scheff-coder/internal/vaultfs"
 )
 
@@ -158,8 +159,12 @@ func (r *Runner) Run(ctx context.Context, slug string) error {
 	if err := r.source(ctx, x, log); err != nil {
 		return r.fail(x, log, tokenNote(log, x.repo, err, err.Error()))
 	}
+	// The run's usage labels: on the key (the gateway tags every call made
+	// with it) and on the engine's own headers, with the run's session.
+	tags, session := usage.Tags(usage.KindCoding, slug, usage.StageEngine, x.effort), usage.Session(usage.KindCoding, slug, x.runID)
 	key, err := r.LiteLLM.Generate(ctx, litellm.KeySpec{Alias: "coder-" + slug + "-" + x.runID, BudgetUSD: keyBudget,
-		Duration: strconv.Itoa(x.timeLimit+keyLifeMarginMin) + "m", Models: keyModels(x.model, r.Config.SmallModel), Metadata: map[string]string{"slug": slug, "purpose": "scheff-coder"}})
+		Duration: strconv.Itoa(x.timeLimit+keyLifeMarginMin) + "m", Models: keyModels(x.model, r.Config.SmallModel), Metadata: map[string]string{"slug": slug, "purpose": "scheff-coder"},
+		Tags: tags})
 	if err != nil {
 		r.dropSource(ctx, slug, log)
 		return r.fail(x, log, "gateway key: "+err.Error())
@@ -170,7 +175,7 @@ func (r *Runner) Run(ctx context.Context, slug string) error {
 	// from the pushed branch, with the thread so far.
 	spec := sandbox.RunSpec{Slug: slug, Repo: x.repo, Base: x.base, Branch: x.branch, Title: x.title, Prompt: x.prompt, Check: x.check, Allow: x.allow,
 		Key: key.Key, Model: x.model, Effort: x.effort, MaxTurns: r.Config.MaxTurns, TimeLimitMin: x.timeLimit, BudgetUSD: keyBudget,
-		Continue: x.continued, Thread: threadText}
+		Continue: x.continued, Thread: threadText, Tags: tags, Session: session}
 	if _, err := r.Sandbox.Start(ctx, spec); err != nil {
 		r.dropSource(ctx, slug, log)
 		return r.fail(x, log, "sandbox: "+err.Error())

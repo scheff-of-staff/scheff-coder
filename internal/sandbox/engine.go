@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/scheff-of-staff/scheff-coder/internal/config"
+	"github.com/scheff-of-staff/scheff-coder/internal/usage"
 )
 
 // PromptVersion names the house rules the engine runs with. It travels with
@@ -63,6 +64,11 @@ type RunSpec struct {
 	// Thread is the thread so far, as the service renders it: the
 	// operator's messages and the agent's earlier answers, newest last.
 	Thread string `json:"thread,omitempty"`
+	// Tags and Session are the run's usage labels (Scheff contracts,
+	// "Usage labels"). They reach the engine by environment only, as
+	// custom headers on its gateway calls.
+	Tags    []string `json:"tags,omitempty"`
+	Session string   `json:"session,omitempty"`
 }
 
 var (
@@ -112,6 +118,17 @@ func (s RunSpec) Validate() error {
 		if config.ValidAllow(c) != nil {
 			return errors.New("allow: a command is blank, spans lines, has a wildcard or is git")
 		}
+	}
+	if len(s.Tags) > usage.MaxTags {
+		return fmt.Errorf("tags: more than %d", usage.MaxTags)
+	}
+	for _, t := range s.Tags {
+		if !usage.ValidTag(t) {
+			return fmt.Errorf("tags: %q is not a usage tag", t)
+		}
+	}
+	if s.Session != "" && !usage.ValidSession(s.Session) {
+		return errors.New("session: not a usage session")
 	}
 	return nil
 }
@@ -298,6 +315,11 @@ func Env(e Engine, spec RunSpec, home string) []string {
 	if spec.Effort != "" {
 		m["CLAUDE_CODE_EFFORT_LEVEL"] = spec.Effort
 		m["CLAUDE_CODE_ALWAYS_ENABLE_EFFORT"] = "1"
+	}
+	// The run's usage labels, as headers on every call the engine makes
+	// to the gateway: tags and the session id, one header per line.
+	if h := usage.EngineHeaders(spec.Tags, spec.Session); h != "" {
+		m["ANTHROPIC_CUSTOM_HEADERS"] = h
 	}
 	for _, k := range []string{"DISABLE_TELEMETRY", "DISABLE_ERROR_REPORTING", "DISABLE_AUTOUPDATER", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"} {
 		m[k] = "1"
