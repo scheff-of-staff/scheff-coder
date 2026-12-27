@@ -11,6 +11,7 @@ import (
 	"unicode"
 
 	"github.com/scheff-of-staff/scheff-coder/internal/litellm"
+	"github.com/scheff-of-staff/scheff-coder/internal/usage"
 )
 
 // Gateway is the part of the gateway client a check uses: a key of its
@@ -72,7 +73,8 @@ func (m *Model) Review(ctx context.Context, kind Kind, text string) (ModelResult
 		return res, nil
 	}
 	key, err := m.Gateway.Generate(ctx, litellm.KeySpec{Alias: fmt.Sprintf("coder-check-%d", m.now().UnixNano()), BudgetUSD: keyBudgetUSD,
-		Duration: keyLife, Models: []string{m.Alias}, Metadata: map[string]string{"purpose": "scheff-coder-check"}})
+		Duration: keyLife, Models: []string{m.Alias}, Metadata: map[string]string{"purpose": "scheff-coder-check"},
+		Tags: usage.Tags(usage.KindCheck, "", usage.StageCheck, "")})
 	if err != nil {
 		res.Error = "the gateway refused a key for the check: " + err.Error()
 		return res, nil

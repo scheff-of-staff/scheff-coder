@@ -17,7 +17,8 @@ through a second GitHub App and puts it on the allowlist; 0.6.0 lets a
 new project carry the operator's longer brief as `docs/brief.md`; 0.6.1
 makes a new project only where the coding App covers every repository
 of the organisation, and says so in words when a repository is outside
-its installation.**
+its installation; 0.7.0 labels every gateway call with the project, the
+run and the stage, for usage tracking.**
 What exists: the coding project in the vault with its states, the
 repository allowlist and limits, the propose/approve API, the sandbox
 (below) and the run step: a LiteLLM key per run, the call to the
@@ -82,6 +83,17 @@ and files, the engine's event counts and denied tool calls, the checks
 with the output of the failed ones, and the engine's closing message,
 marked as model output. The pull request's description is that closing
 message plus a fixed footer naming the run; it, too, is model output.
+
+**Usage labels.** Every call to the gateway is labelled, so its spend
+log reads per project, per run and per stage (Scheff contracts, "Usage
+labels"). The run's key carries `service:coder`, `kind:coding`,
+`project:<slug>`, `stage:engine` and, when the task set one,
+`effort:<level>` as tags in its metadata, which the gateway adds to
+every call made with the key; the engine also sends the same tags and
+the run's session, `coding/<slug>/<run id>`, as headers on each of its
+calls (`ANTHROPIC_CUSTOM_HEADERS`). A text check's key carries
+`service:coder`, `kind:check`, `stage:check`. Labels are slugs and ids
+only, never titles or text, and the model never sees them.
 
 **A thread.** A task is a conversation: the brief, then runs and the
 operator's replies, all on `coder/<slug>`. The first run starts from the
@@ -558,7 +570,8 @@ only for a clone, write for the push), scoped to one repository, live
 an hour, stay in the service (the sandbox gets a bundle, never a token),
 and travel to git as an environment-passed header, never on a command
 line or in a clone's config; errors from GitHub and the gateway are scrubbed of
-anything token-shaped before they are logged. Logs carry metadata only.
+anything token-shaped before they are logged. Logs carry metadata only,
+and so do the usage labels on gateway calls: slugs and ids, never text.
 
 New projects use a second App, so the administration permission (create
 a repository, protect a branch) never sits with the App that runs the
