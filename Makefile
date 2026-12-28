@@ -1,4 +1,4 @@
-VERSION ?= 0.7.0
+VERSION ?= 0.8.0
 IMAGE   ?= ghcr.io/scheff-of-staff/scheff-coder
 SANDBOX_IMAGE ?= ghcr.io/scheff-of-staff/scheff-coder-sandbox
 EGRESS_IMAGE ?= ghcr.io/scheff-of-staff/scheff-coder-egress

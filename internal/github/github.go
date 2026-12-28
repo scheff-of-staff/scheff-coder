@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -38,12 +39,35 @@ type App struct {
 	// it, and may be empty.
 	Installations  map[string]string
 	InstallationID string
-	Key            *rsa.PrivateKey
-	BaseURL        string // https://api.github.com unless a test says otherwise
-	HTTP           *http.Client
-	Now            func() time.Time
-	UserAgent      string
+	// Key is the key the App signs with. Once the App is in use, change
+	// it with SetKey: the maker App's key can be replaced from the
+	// dashboard while a new project is being made.
+	Key       *rsa.PrivateKey
+	BaseURL   string // https://api.github.com unless a test says otherwise
+	HTTP      *http.Client
+	Now       func() time.Time
+	UserAgent string
+
+	mu sync.RWMutex // guards Key
 }
+
+// SetKey replaces the key the App signs with: every JWT from now on is
+// signed with k. nil leaves the App without one.
+func (a *App) SetKey(k *rsa.PrivateKey) {
+	a.mu.Lock()
+	a.Key = k
+	a.mu.Unlock()
+}
+
+// CurrentKey is the key the App signs with now, or nil.
+func (a *App) CurrentKey() *rsa.PrivateKey {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.Key
+}
+
+// HasKey says whether the App has a key to sign with.
+func (a *App) HasKey() bool { return a.CurrentKey() != nil }
 
 // Token is an installation token.
 type Token struct {
@@ -156,8 +180,12 @@ func ParseKey(text string) (*rsa.PrivateKey, error) {
 
 // JWT is the App's own token: RS256, issued by the App id, valid nine
 // minutes, with a minute of clock slack.
-func (a *App) JWT() (string, error) {
-	if a.Key == nil || a.ID == "" {
+func (a *App) JWT() (string, error) { return a.jwtWith(a.CurrentKey()) }
+
+// jwtWith is the App's JWT signed with key, which may not be the App's
+// own: IdentityWith asks GitHub whether it is one of the App's keys.
+func (a *App) jwtWith(key *rsa.PrivateKey) (string, error) {
+	if key == nil || a.ID == "" {
 		return "", errors.New("github app: id and key are required")
 	}
 	now := a.now()
@@ -165,7 +193,7 @@ func (a *App) JWT() (string, error) {
 	claims, _ := json.Marshal(map[string]any{"iss": a.ID, "iat": now.Unix() - 60, "exp": now.Unix() + 9*60})
 	signing := base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(claims)
 	sum := sha256.Sum256([]byte(signing))
-	sig, err := rsa.SignPKCS1v15(rand.Reader, a.Key, crypto.SHA256, sum[:])
+	sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, sum[:])
 	if err != nil {
 		return "", err
 	}
