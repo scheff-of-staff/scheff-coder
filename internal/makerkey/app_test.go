@@ -302,6 +302,18 @@ func TestManifest_TakesOnlyAnHTTPSReturn(t *testing.T) {
 	}
 }
 
+// GitHub goes back to the return exactly as it is written, and the
+// dashboard expects it as it sent it: a return that reads differently
+// once parsed is refused, not tidied.
+func TestManifest_TakesAReturnOnlyAsItIsWritten(t *testing.T) {
+	r := newAppRig(t, false)
+	for _, bad := range []string{"HTTPS://dash.example/coding/setup/maker-app/created", "https://dash.example/coding setup/created"} {
+		if _, err := r.k.Manifest(bad); !errors.Is(err, ErrInput) {
+			t.Errorf("%q: %v", bad, err)
+		}
+	}
+}
+
 func TestManifest_OffWithoutAStoreOrAnOwner(t *testing.T) {
 	r := newAppRig(t, false)
 	r.k.Owner = ""
@@ -600,6 +612,50 @@ func TestInstallation_FindsTheAppMadeHereOnTheOwnerAndRecordsIt(t *testing.T) {
 	}
 }
 
+// A key change holds the writing lock across GitHub's answer; a check
+// that finds nothing new to record doesn't wait for it.
+func TestInstallation_AKnownInstallationDoesNotWaitOnAKeyChange(t *testing.T) {
+	r := newAppRig(t, false)
+	r.gh.made(t, "code-18", "901", "my-org-maker", "my-org", "Organization", makerPerms())
+	r.create(t, "code-18")
+	r.gh.install("901", "9001", "all")
+	if _, err := r.k.Installation(ctx); err != nil {
+		t.Fatal(err)
+	}
+	r.k.writing.Lock()
+	done := make(chan error, 1)
+	go func() { _, err := r.k.Installation(ctx); done <- err }()
+	select {
+	case err := <-done:
+		r.k.writing.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		r.k.writing.Unlock()
+		<-done
+		t.Fatal("the check waited on the key change")
+	}
+}
+
+// Two checks at once both find the installation missing before either
+// records it: the second one to record it changes nothing.
+func TestInstallation_TwoChecksAtOnceRecordItOnce(t *testing.T) {
+	r := newAppRig(t, false)
+	r.gh.made(t, "code-19", "901", "my-org-maker", "my-org", "Organization", makerPerms())
+	r.create(t, "code-19")
+	r.gh.install("901", "9001", "all")
+	info, err := r.k.Installation(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, _ := r.s.History(10)
+	r.k.recordInstallation("901", "9001", info)
+	if after, _ := r.s.History(10); len(after) != len(before) {
+		t.Fatalf("recorded twice: %+v", after)
+	}
+}
+
 func TestInstallation_TheDeploysAppIsAskedByItsId(t *testing.T) {
 	r := newAppRig(t, true)
 	inst, err := r.k.Installation(ctx)
@@ -737,6 +793,20 @@ func TestReplace_NeedsAnApp(t *testing.T) {
 	if n := len(r.gh.asked()); n != 0 {
 		t.Fatalf("GitHub asked %d times", n)
 	}
+}
+
+// Pasting a key before there is an App says so every time, and never
+// uses up the tries the operator needs to make the App.
+func TestReplace_WithoutAnAppDoesNotCountAgainstTheLimit(t *testing.T) {
+	r := newAppRig(t, false)
+	pem := pemOf(newKey(t))
+	for i := 1; i <= 12; i++ {
+		if _, err := r.k.Replace(ctx, Request{PEM: pem, By: operator, DryRun: true}); !errors.Is(err, ErrNothing) {
+			t.Fatalf("try %d: %v", i, err)
+		}
+	}
+	r.gh.made(t, "code-20", "901", "my-org-maker", "my-org", "Organization", makerPerms())
+	r.create(t, "code-20")
 }
 
 func TestStatus_SaysWhereTheAppCameFromAndWhetherOneCanBeMadeHere(t *testing.T) {

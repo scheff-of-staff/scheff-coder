@@ -193,6 +193,20 @@ func TestIdentityAs_SignsAsTheAppItNamesAndLeavesTheAppAlone(t *testing.T) {
 	}
 }
 
+func TestIdentityAs_TakesOnlyAnIdOfDigits(t *testing.T) {
+	key, _ := testKey(t)
+	srv, calls := fakeGitHub(t, 200, `{"id":7,"slug":"old-maker"}`)
+	app := &App{BaseURL: srv.URL}
+	for _, bad := range []string{"7/../installation", "7?x=1", "seven", " 7", "-7"} {
+		if _, err := app.IdentityAs(context.Background(), bad, key); err == nil {
+			t.Errorf("%q taken", bad)
+		}
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("GitHub asked: %+v", *calls)
+	}
+}
+
 func TestSetApp_SwitchesTheIdTheInstallationAndTheKeyAtOnce(t *testing.T) {
 	old, _ := testKey(t)
 	made, _ := testKey(t)
