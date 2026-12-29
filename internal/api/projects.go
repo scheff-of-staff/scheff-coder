@@ -50,7 +50,7 @@ func (s Service) registerProjects(mux *http.ServeMux) {
 			writeJSON(w, 401, unauthorized)
 			return
 		}
-		if s.Projects == nil {
+		if !s.projectsOn() {
 			writeJSON(w, 503, map[string]string{"error": "new projects are off: " + s.projectsOff()})
 			return
 		}
@@ -89,10 +89,18 @@ func (s Service) registerProjects(mux *http.ServeMux) {
 
 // projectsOff says why POST /projects answers 503.
 func (s Service) projectsOff() string {
+	if s.Projects != nil && !s.Projects.Maker.App.HasKey() {
+		return "the maker App has no key: paste one on the dashboard's Coding setup page, or set CODER_MAKER_APP_KEY"
+	}
 	if s.ProjectsOff != "" {
 		return s.ProjectsOff
 	}
 	return "the maker App is not configured"
+}
+
+// projectsOn says new projects can be made now: a maker App with a key.
+func (s Service) projectsOn() bool {
+	return s.Projects != nil && s.Projects.Maker.App.HasKey()
 }
 
 // proposeFirstTask proposes a new project's first task as POST /propose

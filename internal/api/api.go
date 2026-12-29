@@ -19,6 +19,7 @@ import (
 
 	"github.com/scheff-of-staff/scheff-coder/internal/check"
 	"github.com/scheff-of-staff/scheff-coder/internal/config"
+	"github.com/scheff-of-staff/scheff-coder/internal/makerkey"
 	"github.com/scheff-of-staff/scheff-coder/internal/projects"
 	"github.com/scheff-of-staff/scheff-coder/internal/sandbox"
 	"github.com/scheff-of-staff/scheff-coder/internal/vaultfs"
@@ -49,9 +50,15 @@ type Service struct {
 	Live func(ctx context.Context, slug string) (sandbox.Status, error)
 	Now  func() time.Time
 	// Projects creates repositories (POST /projects); nil when the maker
-	// App isn't configured, and ProjectsOff says why.
+	// App isn't configured, and ProjectsOff says why. A maker App without
+	// a key yet is off too, until one is set (projectsOn).
 	Projects    *projects.Creator
 	ProjectsOff string
+	// Keys replaces the maker App's key from the dashboard (POST and
+	// DELETE /maker/key); nil when there is no maker App. Dashboard is
+	// the dashboard's token, the only one a key change is taken with.
+	Keys      *makerkey.Keeper
+	Dashboard string
 	// Check is the model half of POST /validate; nil when the gateway key
 	// isn't set, and ChecksOff says why. The rules run regardless.
 	Check     *check.Model
@@ -191,7 +198,7 @@ func (s Service) Register(mux *http.ServeMux) {
 			sandbox = s.Sandbox()
 		}
 		projectsState := "on"
-		if s.Projects == nil {
+		if !s.projectsOn() {
 			projectsState = "off: " + s.projectsOff()
 		}
 		checksState := "on"

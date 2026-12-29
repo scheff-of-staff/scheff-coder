@@ -18,7 +18,9 @@ new project carry the operator's longer brief as `docs/brief.md`; 0.6.1
 makes a new project only where the coding App covers every repository
 of the organisation, and says so in words when a repository is outside
 its installation; 0.7.0 labels every gateway call with the project, the
-run and the stage, for usage tracking.**
+run and the stage, for usage tracking; 0.8.0 takes a new maker key
+pasted on the dashboard, proven with GitHub and sealed on the data
+folder, and says which held keys GitHub still takes.**
 What exists: the coding project in the vault with its states, the
 repository allowlist and limits, the propose/approve API, the sandbox
 (below) and the run step: a LiteLLM key per run, the call to the
@@ -253,8 +255,9 @@ listed, and the service says how many at start. The settings file still
 wins for a name in both.
 
 **The maker App, from the dashboard.** `GET /maker` says what is
-configured: the App and installation ids, the owner, whether the key
-is set, how many repositories the service made; never the key. `POST
+configured: the App and installation ids, the owner, the key in use by
+its fingerprint and where it came from, how many repositories the
+service made; never the key. `POST
 /maker/check` has GitHub say whether the key and the installation are
 what the settings claim: it signs the App's JWT and reads `GET /app`
 (the App's name, slug, owner and permissions) and `GET
@@ -265,10 +268,48 @@ repositories only. It ends with New project's first check, so a setup
 that would stop there shows before a project is tried: a note when the
 coding App's installation on the owner is someone else's or on selected
 repositories, with the page to change it on. The answer carries the
-maker App's settings page on GitHub, where keys are made and revoked; a
-new key reaches the service through the secrets store (`make
-coder-maker-app ORG=… REPLACE=1` on the hub's controller, or `make
-secrets-set`). No route takes or shows a key.
+maker App's settings page on GitHub, where keys are made and revoked,
+and GitHub's word on the other keys the service holds (`held`, below).
+
+**The maker key from the dashboard.** A new key can come from the
+deploy's secrets store (`CODER_MAKER_APP_KEY`, read at start) or be
+pasted on the dashboard's Coding setup page, which sends it here:
+
+1. `POST /maker/key` with `dry_run`: the service signs the App's JWT
+   with the pasted key and asks `GET /app`. GitHub answers only for a
+   key of this App, so a key of another App, a deleted one or a typo is
+   refused there (`422`) and nothing is kept. The answer is GitHub's
+   word on the App and the key's **fingerprint**: the one GitHub lists
+   under the App's private keys (SHA-256 of the public key, base64), so
+   the operator can tell which key on that page is which.
+2. The same key with `confirm`, that fingerprint: asked again, then
+   sealed on the data folder (`maker.json`, AES-256-GCM under a key
+   derived from `CODER_MAKER_KEY_SEAL`, bound to the App id) and in use
+   at once, for the next call to GitHub. No restart: a new project
+   being made carries on with it, since GitHub said it is the same
+   App's.
+3. On the App's settings page, delete the old key. `POST /maker/check`
+   then says, under `held`, whether GitHub still takes each key the
+   service holds besides the one in use: the deploy's while the pasted
+   one is in use, and the pasted key it replaced, kept sealed until
+   GitHub refuses it and then deleted. That is how a revocation is
+   seen to have taken.
+
+The key set from the dashboard wins over the deploy's. `DELETE
+/maker/key`, with the fingerprint of the key in use, deletes it and goes
+back to the deploy's (without one, new projects stop until a key comes).
+A maker App with its ids but no key yet waits for one: with the seal
+set, new projects are off, and say so, until a key is pasted.
+
+Only the dashboard's token can change the key, never the service's,
+and the request names the operator its sign-in let in
+(`X-Coder-Operator`). At most ten key requests an hour, refused ones
+included. Every change, and every key GitHub refused, is a line in
+`maker-audit.jsonl` on the data folder and in the log (`coder.maker_key`:
+when, who, the action, fingerprints, never a key); `GET /maker` shows the
+last ten. Without the seal, key changes are off and say why; a stored
+key the seal can't open (it changed), or one for another App id than
+the deploy names, is set aside with a note and the deploy's key is used.
 
 ## Text check
 
@@ -336,13 +377,15 @@ Environment (see [config.example.env](config.example.env)):
 | `CODER_WORK` | `/tmp/scheff-coder` | where bundles are applied before the push; emptied after every run |
 | `CODER_DATA` | `/data` | the service's own data: `repos.json`, the repositories it created. A volume; without the folder new projects are off and the service says so |
 | `CODER_MAKER_APP_ID`, `CODER_MAKER_INSTALLATION_ID` | | the maker App (Administration and Contents read/write, Metadata read) and its installation on the new-project organisation; a different App from `CODER_GITHUB_APP_ID`, or the service refuses to start |
-| `CODER_MAKER_APP_KEY` or `CODER_MAKER_APP_KEY_FILE` | | the maker App's private key, as the coding App's |
+| `CODER_MAKER_APP_KEY` or `CODER_MAKER_APP_KEY_FILE` | | the maker App's private key, as the coding App's; a key pasted on the dashboard wins over it |
+| `CODER_MAKER_KEY_SEAL` | | at least 32 characters (the hub's deploy generates 48): what a key pasted on the dashboard is sealed with on the data folder. Unset turns key changes from the dashboard off. Changing it sets a stored key aside, so it is never rotated on its own: go back to the deploy's key first, then paste the key again |
 
 The run step is on only when the gateway key, the sandbox token and the
 GitHub App (id, an installation, key) are all set. New projects are on
 when, besides, the maker App (id, installation, key), the data folder
-and the settings' `new_repo_owner` are; `/healthz` says which is off
-and why. A key that is set but unreadable stops the service: a
+and the settings' `new_repo_owner` are (the key from the deploy, or
+pasted on the dashboard when `CODER_MAKER_KEY_SEAL` is set); `/healthz`
+says which is off and why. A key that is set but unreadable stops the service: a
 misconfiguration must not pass quietly.
 
 Settings file (see [coder.example.json](coder.example.json)), rendered
@@ -373,7 +416,7 @@ default unnoticed.
 ## API
 
 All routes but `/healthz` need `X-Coder-Token` (the service token or the
-dashboard's). Answers are JSON.
+dashboard's; `/maker/key` the dashboard's only). Answers are JSON.
 
 | Route | Does |
 |---|---|
@@ -389,8 +432,10 @@ dashboard's). Answers are JSON.
 | `POST /projects` `{"name","description","claude_md","stack","first_task_title"?,"first_task"?,"project_brief"?}` | makes a repository in `new_repo_owner` through the maker App and puts it on the allowlist (see New project): `201` with the steps, `url`, `base` and the first task's `slug`; `400` on a bad request; `409` when a repository by that name exists and the service didn't make it; `502` when a step failed, with the steps (the same request again resumes); `503` when new projects are off |
 | `GET /repos` | the allowlist, both sources: `name`, `base`, `check`, `allow`, `source` (`settings` or `created`) |
 | `GET /stacks` | what a new project may be made of: `id`, `label`, `check`, `allow`, `note` |
-| `GET /maker` | the maker App as configured: `on`, and then `app_id`, `installation_id`, `owner`, `key` (`set`), `created` (repositories the service made); or `off` and why. Never the key |
-| `POST /maker/check` | GitHub's word on the maker App: `200` with `ok`, `app` (`id`, `slug`, `name`, `owner`, `url`, `settings_url`, `permissions`), `installation` (`id`, `account`, `repository_selection`, `permissions`), `notes` (what is off, the coding App's reach of a new project included) and `checked_at`; `502` when GitHub refuses the key or has no such installation, with its words; `503` when new projects are off |
+| `GET /maker` | the maker App as configured: `on`, and then `app_id`, `installation_id`, `owner`, `key` (`set`, or empty while it has none), `created` (repositories the service made); or `off` and why. Always `key_writes` (`on`, or `off: ` and why), and with a maker App `key_source` (`dashboard`, `deploy` or empty), `fingerprint`, `key_set_at`, `key_set_by`, `deploy_fingerprint`, `previous_fingerprint`, `key_problem` and `history` (the audit's last ten: `at`, `action`, `by`, `app`, `fingerprint`, `previous`, `ok`, `reason`). Never a key |
+| `POST /maker/check` | GitHub's word on the maker App: `200` with `ok`, `app` (`id`, `slug`, `name`, `owner`, `url`, `settings_url`, `permissions`), `installation` (`id`, `account`, `repository_selection`, `permissions`), `notes` (what is off, the coding App's reach of a new project included), `held` (each other key the service holds: `role` `deploy` or `previous`, `fingerprint`, `accepted`, `dropped`, `error`) and `checked_at`; `502` when GitHub refuses the key or has no such installation, with its words and `held`; `503` when new projects are off |
+| `POST /maker/key` `{"pem","dry_run"?,"confirm"?}` | the dashboard's token and `X-Coder-Operator`: a new maker key, proven with GitHub (see The maker key from the dashboard). `200` with `changed`, `dry_run`, `fingerprint`, `in_use`, `previous` and `app` (GitHub's word); `400` not a key or a bad request; `403` another token; `409` unconfirmed, or the key in use already; `422` GitHub refused it; `429` past the limit, with `Retry-After`; `502` GitHub out of reach; `503` key changes off, and why |
+| `DELETE /maker/key` `{"confirm"}` | the dashboard's token and `X-Coder-Operator`: back to the deploy's key, `confirm` the fingerprint of the key in use; `200` with `in_use` and `previous`; `409` unconfirmed, or no key from the dashboard in use; the rest as `POST` |
 | `POST /validate` `{"kind","text","model"?}` | reads a text for intent toward the agent (see Text check): `200` with `kind`, `verdict` (`clear`, `caution`, `refuse`), `checks` (each rule's verdict), `findings` (`check`, `level`, `quote`, `line`, `why`, `source` `rule` or `model`), `model` (`alias`, `verdict`, `summary`, or `error` when it didn't run; absent with `"model": false`) and an `advisory`; `400` on an unknown kind, an empty text or one over 64 KiB; `429` while two model readings are already on (the rules alone, `"model": false`, always answer). Takes up to 75 seconds while the model reads |
 | `GET /healthz` | `ok`, `version`, `running`, `pending`, `max_runs`, `model`, `repos` (both sources), `sandbox` (`unconfigured`, `unreachable`, or the sandbox's engine version and slots), `projects` (`on`, or `off: ` and why), `checks` (the text check's model half: `on`, or `off: ` and why) |
 
@@ -584,6 +629,15 @@ one file), scoped to the one repository once it exists. The service
 calls no GitHub route that deletes anything, and a test pins the routes
 it may call.
 
+The maker key changes from the dashboard only with the dashboard's
+token, never the service's, and with the login the dashboard's sign-in
+let in; a key is kept only after GitHub said it is this App's, only
+sealed (AES-256-GCM, bound to the App id, under a seal that lives in the
+secrets store, not on the data folder), on a folder the sandbox never
+mounts, and only after a dry run and a confirmation by its fingerprint.
+At most ten key requests an hour. No answer and no log line holds a
+key: fingerprints name them, in the log and in `maker-audit.jsonl`.
+
 The text check treats the operator's text as data: the model reads it
 between markers with an instruction to follow nothing in it, on a key
 minted for that one question (a 25-cent cap, minutes long, one alias)
@@ -607,7 +661,8 @@ internal/sandbox/sandboxtest/  a fake engine and a file:// repository fixture fo
 internal/sandboxclient/    the service's client for the sandbox API
 internal/litellm/          virtual keys: generate, spend, delete; one question to a model on a given key
 internal/check/            the text check: the rules (hidden characters, encoded blocks, instructions, secrets, guard rails) and the model's reading
-internal/github/           the GitHub App: JWT, installation tokens (read, write), draft pull request, git auth header; the maker App: create a repository, write a file, protect a branch
+internal/github/           the GitHub App: JWT, installation tokens (read, write), draft pull request, git auth header, a key's fingerprint; the maker App: create a repository, write a file, protect a branch
+internal/makerkey/         the maker key pasted on the dashboard: sealed on the data folder, proven with GitHub, the audit
 internal/projects/         new projects: the stacks, repos.json (the allowlist's second source), the resumable create
 internal/projects/projectstest/  a fake GitHub pinned to the routes the maker may call
 internal/bundle/           fetch a branch into a bundle for the sandbox; apply the sandbox's bundle onto a fresh clone, check it (ancestry, deny paths, size), push coder/<slug>
