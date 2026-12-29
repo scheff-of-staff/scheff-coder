@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/scheff-of-staff/scheff-coder/internal/github"
 	"github.com/scheff-of-staff/scheff-coder/internal/makerkey"
 	"github.com/scheff-of-staff/scheff-coder/internal/projects"
 )
@@ -22,7 +23,10 @@ import (
 // made there, and a key pasted on the page (package makerkey): proven
 // with GitHub before it is kept, sealed on the data folder, in use at
 // once. Only the dashboard's token may change the key, with the login
-// its sign-in let in; no route shows one.
+// its sign-in let in; no route shows one. The dashboard can make the
+// maker App itself the same way (POST /maker/app/manifest, then POST
+// /maker/app with the code GitHub sends back): GitHub hands the App's
+// key to this service, never to a page.
 
 // OperatorHeader carries the login the dashboard's sign-in let in: a
 // key change says who made it.
@@ -36,12 +40,21 @@ const makerCheckTimeout = 20 * time.Second
 // maxKeyBody is a key request's size: a PEM is under 4 KiB.
 const maxKeyBody = 16 << 10
 
+// maxAppBody is a maker App request's size: a return address or a code.
+const maxAppBody = 4 << 10
+
+// What keyAuth admits, for its words.
+const (
+	keyChanges = "key changes"
+	appChanges = "maker App changes"
+)
+
 // operatorRe is a login as it can travel in a header: printable, no
 // spaces.
 var operatorRe = regexp.MustCompile(`^[\x21-\x7e]{1,254}$`)
 
-// registerMaker adds GET /maker, POST /maker/check, and POST and DELETE
-// /maker/key.
+// registerMaker adds GET /maker, POST /maker/check, POST and DELETE
+// /maker/key, and POST /maker/app/manifest and /maker/app.
 func (s Service) registerMaker(mux *http.ServeMux) {
 	unauthorized := map[string]string{"error": "missing or invalid " + Header}
 
@@ -57,11 +70,13 @@ func (s Service) registerMaker(mux *http.ServeMux) {
 				created = len(s.Config.Created())
 			}
 			m := s.Projects.Maker
-			out = map[string]any{"on": s.projectsOn(), "app_id": m.App.ID, "installation_id": m.App.InstallationID, "owner": m.Owner,
+			id, inst := m.App.IDs()
+			out = map[string]any{"on": s.projectsOn(), "app_id": id, "installation_id": inst, "installed": inst != "", "owner": m.Owner,
 				"key": "", "created": created}
-			if s.projectsOn() {
+			if m.App.HasKey() {
 				out["key"] = "set"
-			} else {
+			}
+			if !s.projectsOn() {
 				out["off"] = s.projectsOff()
 			}
 		}
@@ -74,7 +89,9 @@ func (s Service) registerMaker(mux *http.ServeMux) {
 			writeJSON(w, 401, unauthorized)
 			return
 		}
-		if !s.projectsOn() {
+		// Not projectsOn: the check is how an App made on the dashboard
+		// finds its installation.
+		if !s.makerReady() {
 			writeJSON(w, 503, map[string]string{"error": "new projects are off: " + s.projectsOff()})
 			return
 		}
@@ -89,11 +106,20 @@ func (s Service) registerMaker(mux *http.ServeMux) {
 		}
 		app := map[string]any{"id": info.ID, "slug": info.Slug, "name": info.Name, "owner": info.Owner.Login, "url": info.HTMLURL,
 			"settings_url": info.SettingsURL(), "permissions": info.Permissions}
-		inst, err := m.App.Installation(ctx, m.App.InstallationID)
+		inst, err := s.installation(ctx)
 		if err != nil {
 			s.logger().Warn("coder.maker_check", "ok", false, "step", "installation", "err", err.Error())
-			writeJSON(w, 502, map[string]any{"ok": false, "app": app, "error": "GitHub has no installation " + m.App.InstallationID + " for this App: " + err.Error(),
-				"held": s.heldKeys(ctx)})
+			out := map[string]any{"ok": false, "app": app, "held": s.heldKeys(ctx)}
+			_, instID := m.App.IDs()
+			switch {
+			case errors.Is(err, makerkey.ErrNotInstalled):
+				out["error"], out["install_url"] = err.Error(), github.InstallURL(info.Slug)
+			case instID != "":
+				out["error"] = "GitHub has no installation " + instID + " for this App: " + err.Error()
+			default:
+				out["error"] = "couldn't ask GitHub where the maker App is installed: " + err.Error()
+			}
+			writeJSON(w, 502, out)
 			return
 		}
 		var notes []string
@@ -127,7 +153,7 @@ func (s Service) registerMaker(mux *http.ServeMux) {
 	})
 
 	mux.HandleFunc("POST /maker/key", func(w http.ResponseWriter, r *http.Request) {
-		by, ok := s.keyAuth(w, r)
+		by, ok := s.keyAuth(w, r, keyChanges)
 		if !ok {
 			return
 		}
@@ -151,7 +177,7 @@ func (s Service) registerMaker(mux *http.ServeMux) {
 	})
 
 	mux.HandleFunc("DELETE /maker/key", func(w http.ResponseWriter, r *http.Request) {
-		by, ok := s.keyAuth(w, r)
+		by, ok := s.keyAuth(w, r, keyChanges)
 		if !ok {
 			return
 		}
@@ -169,22 +195,88 @@ func (s Service) registerMaker(mux *http.ServeMux) {
 		}
 		writeJSON(w, 200, keyResult(res))
 	})
+
+	// The maker App's manifest, for the dashboard's page to post to
+	// GitHub's new-App form. Nothing changes until GitHub sends the code.
+	mux.HandleFunc("POST /maker/app/manifest", func(w http.ResponseWriter, r *http.Request) {
+		by, ok := s.keyAuth(w, r, appChanges)
+		if !ok {
+			return
+		}
+		var body struct {
+			RedirectURL string `json:"redirect_url"`
+		}
+		if err := decode(w, r, maxAppBody, &body); err != nil {
+			writeJSON(w, 400, map[string]string{"error": "body must be JSON with redirect_url, the dashboard's address GitHub sends the code back to"})
+			return
+		}
+		m, err := s.Keys.Manifest(body.RedirectURL)
+		if err != nil {
+			writeKeyError(w, err)
+			return
+		}
+		s.logger().Info("coder.maker_app", "action", "manifest", "by", by, "owner", m.Owner, "name", m.Name)
+		writeJSON(w, 200, map[string]any{"post_to": m.PostTo, "manifest": m.JSON, "owner": m.Owner, "name": m.Name})
+	})
+
+	// The code GitHub sent back: the App it made and the App's key, kept
+	// and in use at once. A refused App is named with its settings page,
+	// to delete it there.
+	mux.HandleFunc("POST /maker/app", func(w http.ResponseWriter, r *http.Request) {
+		by, ok := s.keyAuth(w, r, appChanges)
+		if !ok {
+			return
+		}
+		var body struct {
+			Code string `json:"code"`
+		}
+		if err := decode(w, r, maxAppBody, &body); err != nil {
+			writeJSON(w, 400, map[string]string{"error": "body must be JSON with code, the one GitHub sent back"})
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), makerCheckTimeout)
+		defer cancel()
+		made, err := s.Keys.Create(ctx, body.Code, by)
+		if stray := makerkey.StrayApp(err); stray != nil {
+			writeJSON(w, 422, map[string]any{"error": err.Error(), "app": map[string]any{"slug": stray.Slug, "owner": stray.Owner, "settings_url": stray.SettingsURL}})
+			return
+		}
+		if err != nil {
+			writeKeyError(w, err)
+			return
+		}
+		id, _ := strconv.ParseInt(made.ID, 10, 64)
+		writeJSON(w, 200, map[string]any{"ok": true, "changed": true, "fingerprint": made.Fingerprint, "replaced": made.Replaced,
+			"app": map[string]any{"id": id, "slug": made.Slug, "name": made.Name, "owner": made.Owner, "url": made.HTMLURL,
+				"settings_url": made.SettingsURL, "install_url": made.InstallURL}})
+	})
 }
 
-// keyAuth admits a key change, or answers the request itself: the
-// dashboard's token, never the service's, with the login the
-// dashboard's sign-in let in.
-func (s Service) keyAuth(w http.ResponseWriter, r *http.Request) (string, bool) {
+// installation is GitHub's word on the maker App's installation: through
+// the keeper, which finds and records an App made on the dashboard's,
+// or by the deploy's id when there is no keeper.
+func (s Service) installation(ctx context.Context) (github.InstallationInfo, error) {
+	if s.Keys != nil {
+		return s.Keys.Installation(ctx)
+	}
+	_, inst := s.Projects.Maker.App.IDs()
+	return s.Projects.Maker.App.Installation(ctx, inst)
+}
+
+// keyAuth admits a key change or a maker App change (what names it),
+// or answers the request itself: the dashboard's token, never the
+// service's, with the login the dashboard's sign-in let in.
+func (s Service) keyAuth(w http.ResponseWriter, r *http.Request, what string) (string, bool) {
 	if !authed(s.Tokens, r) {
 		writeJSON(w, 401, map[string]string{"error": "missing or invalid " + Header})
 		return "", false
 	}
 	if s.Dashboard == "" {
-		writeJSON(w, 503, map[string]string{"error": "key changes are off: they are taken with the dashboard's token, and CODER_DASHBOARD_TOKEN is not set"})
+		writeJSON(w, 503, map[string]string{"error": what + " are off: they are taken with the dashboard's token, and CODER_DASHBOARD_TOKEN is not set"})
 		return "", false
 	}
 	if subtle.ConstantTimeCompare([]byte(r.Header.Get(Header)), []byte(s.Dashboard)) != 1 {
-		writeJSON(w, 403, map[string]string{"error": "key changes are taken with the dashboard's token only, from its signed-in page"})
+		writeJSON(w, 403, map[string]string{"error": what + " are taken with the dashboard's token only, from its signed-in page"})
 		return "", false
 	}
 	by := r.Header.Get(OperatorHeader)
@@ -193,33 +285,49 @@ func (s Service) keyAuth(w http.ResponseWriter, r *http.Request) (string, bool) 
 		return "", false
 	}
 	if s.Keys == nil {
-		why := s.projectsOff()
-		if s.Projects != nil {
-			why = "this service keeps no key of its own"
-		}
-		writeJSON(w, 503, map[string]string{"error": "key changes are off: " + why})
+		writeJSON(w, 503, map[string]string{"error": what + " are off: " + s.keysOff()})
 		return "", false
 	}
 	return by, true
+}
+
+// keysOff is why there is no keeper.
+func (s Service) keysOff() string {
+	if s.Projects != nil {
+		return "this service keeps no key of its own"
+	}
+	return s.projectsOff()
 }
 
 // keyStatus adds the key's status to GET /maker's answer. key_writes is
 // always there: a dashboard tells by it that this service takes keys.
 func (s Service) keyStatus(out map[string]any) {
 	if s.Keys == nil {
-		why := s.projectsOff()
-		if s.Projects != nil {
-			why = "this service keeps no key of its own"
-		}
-		out["key_writes"] = "off: " + why
+		out["key_writes"] = "off: " + s.keysOff()
+		out["app_writes"] = "off: " + s.keysOff()
 		return
 	}
 	st := s.Keys.Status()
-	writes := st.Writes
-	if writes == "on" && s.Dashboard == "" {
-		writes = "off: CODER_DASHBOARD_TOKEN is not set"
+	writes, appWrites := st.Writes, st.AppWrites
+	if s.Dashboard == "" {
+		if writes == "on" {
+			writes = "off: CODER_DASHBOARD_TOKEN is not set"
+		}
+		if appWrites == "on" {
+			appWrites = "off: CODER_DASHBOARD_TOKEN is not set"
+		}
 	}
 	out["key_writes"] = writes
+	out["app_writes"] = appWrites
+	out["app_source"] = st.AppSource
+	out["deploy_app_id"] = st.DeployApp
+	if a := st.App; a != nil {
+		out["app_slug"], out["app_name"], out["app_created_at"], out["app_created_by"] = a.Slug, a.Name, a.CreatedAt, a.CreatedBy
+		out["settings_url"] = github.AppSettingsURL(a.Owner, "Organization", a.Slug)
+		if st.Installation == "" {
+			out["install_url"] = github.InstallURL(a.Slug)
+		}
+	}
 	out["key_source"] = st.Source
 	out["fingerprint"] = st.Fingerprint
 	out["key_set_at"] = st.SetAt

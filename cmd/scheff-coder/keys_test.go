@@ -47,9 +47,12 @@ func TestBuildCreator_AKeyStillToComeFromTheDashboard(t *testing.T) {
 		t.Fatalf("no data folder to keep a key in: %v %q", c, off)
 	}
 
+	// No maker App in the deploy, with a seal, a data folder and the
+	// owner: one is still to make on the dashboard (0.9.0), so the
+	// creator waits for it with no App and no key.
 	t.Setenv("CODER_MAKER_APP_ID", "")
 	t.Setenv("CODER_MAKER_INSTALLATION_ID", "")
-	if c, off := buildCreator(cfg, store, coding, quiet()); c != nil || off != "the maker App is not configured" {
+	if c, off := buildCreator(cfg, store, coding, quiet()); c == nil || off != "" || c.Maker.App.HasKey() {
 		t.Fatalf("a seal alone: %v %q", c, off)
 	}
 }

@@ -10,7 +10,9 @@
 //	GET  /maker     the maker App as configured (ids, owner, the key's fingerprint; never the key)
 //	POST /maker/check                            GitHub confirms the maker App's key and installation, and the coding App's reach
 //	POST /maker/key {"pem","dry_run"|"confirm"}  the dashboard's: a new maker key, proven with GitHub, sealed, in use at once
-//	DELETE /maker/key {"confirm"}                the dashboard's: back to the deploy's maker key
+//	DELETE /maker/key {"confirm"}                the dashboard's: back to the deploy's maker key (and App)
+//	POST /maker/app/manifest {"redirect_url"}    the dashboard's: the maker App's manifest, for GitHub's new-App form
+//	POST /maker/app {"code"}                     the dashboard's: the App GitHub made from it and its key, sealed, in use at once
 //	GET  /healthz   liveness, version, slots, queue, the sandbox, new projects, the check
 //
 // Env-only configuration (config.example.env); the repository allowlist
@@ -143,15 +145,24 @@ func main() {
 	// After the creator: the keeper may put a key set from the
 	// dashboard in place of the deploy's.
 	keys := buildKeeper(creator, logger)
+	var makerID, makerInst string
+	if creator != nil {
+		makerID, makerInst = creator.Maker.App.IDs()
+	}
 	switch {
 	case creator == nil:
 		logger.Warn("coder.projects_off", "reason", projectsOff)
+	case makerID == "":
+		logger.Warn("coder.projects_off", "reason", "no maker App yet: create it on the dashboard's Coding setup page, or with make coder-maker-app and a deploy")
 	case !creator.Maker.App.HasKey():
 		logger.Warn("coder.projects_off", "reason", "the maker App has no key yet: paste one on the dashboard's Coding setup page, or set CODER_MAKER_APP_KEY",
-			"maker_app", creator.Maker.App.ID)
+			"maker_app", makerID)
+	case makerInst == "":
+		logger.Warn("coder.projects_off", "reason", "the maker App isn't installed yet: install it on GitHub, then Check on GitHub on the dashboard's Coding setup page",
+			"maker_app", makerID)
 	default:
-		logger.Info("coder.projects_on", "owner", cfg.NewRepoOwner, "maker_app", creator.Maker.App.ID, "created", len(store.Repos()),
-			"key", keys.Status().Source)
+		logger.Info("coder.projects_on", "owner", cfg.NewRepoOwner, "maker_app", makerID, "created", len(store.Repos()),
+			"key", keys.Status().Source, "app", keys.Status().AppSource)
 	}
 	if checker == nil {
 		logger.Warn("coder.checks_off", "reason", checksOff)
@@ -333,6 +344,9 @@ func openStore(cfg *config.Config, logger *slog.Logger) *projects.Store {
 // comes from the deploy, or from the dashboard (buildKeeper): with a
 // seal and a data folder to keep one in, a maker App without a key yet
 // gets its creator, and new projects wait, off, until a key is pasted.
+// With no maker App in the deploy at all, the same seal and data folder
+// and an organisation for new projects let the dashboard make the App:
+// the creator waits with no App until it does.
 func buildCreator(cfg *config.Config, store *projects.Store, coding *github.App, logger *slog.Logger) (*projects.Creator, string) {
 	appID, instID := env("CODER_MAKER_APP_ID", ""), env("CODER_MAKER_INSTALLATION_ID", "")
 	keyText, keyFile := os.Getenv("CODER_MAKER_APP_KEY"), env("CODER_MAKER_APP_KEY_FILE", "")
@@ -341,7 +355,10 @@ func buildCreator(cfg *config.Config, store *projects.Store, coding *github.App,
 	// switch below says so.
 	dashboardKey := env("CODER_MAKER_KEY_SEAL", "") != ""
 	if appID == "" && instID == "" && !deployKey {
-		return nil, "the maker App is not configured"
+		if !dashboardKey || store == nil || cfg.NewRepoOwner == "" {
+			return nil, "the maker App is not configured"
+		}
+		return newCreator(&github.App{BaseURL: env("CODER_GITHUB_API", ""), UserAgent: "scheff-coder/" + version}, cfg, store, coding, logger), ""
 	}
 	var missing []string
 	for _, c := range []struct{ name, value string }{{"CODER_MAKER_APP_ID", appID}, {"CODER_MAKER_INSTALLATION_ID", instID}} {
@@ -369,6 +386,10 @@ func buildCreator(cfg *config.Config, store *projects.Store, coding *github.App,
 		key = loadKey("maker app key", keyText, keyFile, logger)
 	}
 	app := &github.App{ID: appID, InstallationID: instID, Key: key, BaseURL: env("CODER_GITHUB_API", ""), UserAgent: "scheff-coder/" + version}
+	return newCreator(app, cfg, store, coding, logger), ""
+}
+
+func newCreator(app *github.App, cfg *config.Config, store *projects.Store, coding *github.App, logger *slog.Logger) *projects.Creator {
 	return &projects.Creator{
 		Maker: &github.Maker{App: app, Owner: cfg.NewRepoOwner},
 		Store: store,
@@ -376,20 +397,24 @@ func buildCreator(cfg *config.Config, store *projects.Store, coding *github.App,
 		// owner must cover every repository there, a new one included.
 		Reach:  projects.Reach(coding, reachTimeout),
 		Logger: logger,
-	}, ""
+	}
 }
 
 // buildKeeper wires the maker key's changes from the dashboard (POST and
-// DELETE /maker/key), or says, on the keeper, why they're off: a key is
-// kept only sealed, so without CODER_MAKER_KEY_SEAL there are none.
-// Not a reason to stop the service: runs don't depend on it, and the
-// setup page says what is missing. nil without a maker App.
+// DELETE /maker/key) and the maker App made there (POST /maker/app), or
+// says, on the keeper, why they're off: a key is kept only sealed, so
+// without CODER_MAKER_KEY_SEAL there are none. Not a reason to stop the
+// service: runs don't depend on it, and the setup page says what is
+// missing. nil without a creator. The keeper knows the deploy's App, to
+// go back to; the organisation an App made there must be on; and the
+// coding App, which it must not be.
 func buildKeeper(creator *projects.Creator, logger *slog.Logger) *makerkey.Keeper {
 	if creator == nil {
 		return nil
 	}
 	app := creator.Maker.App
-	k := &makerkey.Keeper{App: app, Deploy: app.CurrentKey(), Logger: logger}
+	k := &makerkey.Keeper{App: app, Deploy: app.CurrentKey(), Logger: logger, Owner: creator.Maker.Owner,
+		CodingID: env("CODER_GITHUB_APP_ID", ""), DeployID: env("CODER_MAKER_APP_ID", ""), DeployInstallation: env("CODER_MAKER_INSTALLATION_ID", "")}
 	dataDir := env("CODER_DATA", "/data")
 	store, err := makerkey.Open(dataDir, env("CODER_MAKER_KEY_SEAL", ""))
 	switch {

@@ -50,13 +50,16 @@ type Service struct {
 	Live func(ctx context.Context, slug string) (sandbox.Status, error)
 	Now  func() time.Time
 	// Projects creates repositories (POST /projects); nil when the maker
-	// App isn't configured, and ProjectsOff says why. A maker App without
-	// a key yet is off too, until one is set (projectsOn).
+	// App isn't configured, and ProjectsOff says why. A creator with no
+	// maker App yet (one to make on the dashboard), an App without a key
+	// yet, or one without an installation yet is off too, until it has
+	// all three (projectsOn).
 	Projects    *projects.Creator
 	ProjectsOff string
 	// Keys replaces the maker App's key from the dashboard (POST and
-	// DELETE /maker/key); nil when there is no maker App. Dashboard is
-	// the dashboard's token, the only one a key change is taken with.
+	// DELETE /maker/key) and keeps the maker App made there (POST
+	// /maker/app); nil when there is no creator. Dashboard is the
+	// dashboard's token, the only one a key or App change is taken with.
 	Keys      *makerkey.Keeper
 	Dashboard string
 	// Check is the model half of POST /validate; nil when the gateway key
