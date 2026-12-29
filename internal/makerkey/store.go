@@ -1,5 +1,6 @@
 // Package makerkey keeps the maker App's private key when it is set
-// from the dashboard (README, "The maker key from the dashboard").
+// from the dashboard (README, "The maker key from the dashboard"), and
+// the maker App itself when it is made there (app.go).
 //
 // The key is sealed on the service's own data folder, which the sandbox
 // never mounts: AES-256-GCM under a key derived from
@@ -85,12 +86,28 @@ func Open(dir, seal string) (*Store, error) {
 
 // Record is maker.json: the App the key is for, the key in use, and the
 // one it replaced, kept until GitHub refuses it so the dashboard can
-// confirm a revocation.
+// confirm a revocation. App is there when the App itself was made from
+// the dashboard: then it is the maker App in use, not the deploy's. A
+// service that predates it reads the record as a key for another App
+// and sets it aside.
 type Record struct {
-	Version  int     `json:"version"`
-	AppID    string  `json:"app_id"`
-	Key      *Sealed `json:"key,omitempty"`
-	Previous *Sealed `json:"previous,omitempty"`
+	Version  int        `json:"version"`
+	AppID    string     `json:"app_id"`
+	Key      *Sealed    `json:"key,omitempty"`
+	Previous *Sealed    `json:"previous,omitempty"`
+	App      *AppRecord `json:"app,omitempty"`
+}
+
+// AppRecord is a maker App made from the dashboard: its name on GitHub,
+// the organisation it is on, its installation once the service found
+// it, and when and by whom it was made.
+type AppRecord struct {
+	Slug         string `json:"slug"`
+	Name         string `json:"name"`
+	Owner        string `json:"owner"`
+	Installation string `json:"installation_id,omitempty"`
+	CreatedAt    string `json:"created_at"`
+	CreatedBy    string `json:"created_by"`
 }
 
 // Sealed is a key as maker.json keeps it: its fingerprint, when and by
@@ -226,13 +243,16 @@ func replaceFile(path string, data []byte) error {
 	return os.Rename(tmp, path)
 }
 
-// Entry is a line of the audit: a change of key, or a key GitHub
-// refused. Never a key: fingerprints name them.
+// Entry is a line of the audit: a change of key or of App, or a key or
+// an App refused. Never a key: fingerprints name them.
 type Entry struct {
-	At          string `json:"at"`
-	Action      string `json:"action"` // replace | remove | refused | previous-revoked
+	At string `json:"at"`
+	// replace | remove | refused | previous-revoked, and for an App made
+	// from the dashboard app-created | app-refused | installed
+	Action      string `json:"action"`
 	By          string `json:"by,omitempty"`
 	App         string `json:"app"`
+	Slug        string `json:"slug,omitempty"`
 	Fingerprint string `json:"fingerprint,omitempty"`
 	Previous    string `json:"previous,omitempty"`
 	OK          bool   `json:"ok"`

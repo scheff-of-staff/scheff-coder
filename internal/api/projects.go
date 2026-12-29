@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/scheff-of-staff/scheff-coder/internal/config"
+	"github.com/scheff-of-staff/scheff-coder/internal/makerkey"
 	"github.com/scheff-of-staff/scheff-coder/internal/projects"
 	"github.com/scheff-of-staff/scheff-coder/internal/vaultfs"
 )
@@ -50,6 +51,18 @@ func (s Service) registerProjects(mux *http.ServeMux) {
 			writeJSON(w, 401, unauthorized)
 			return
 		}
+		// An App made on the dashboard finds its installation here when
+		// no check found it first.
+		if s.Keys != nil && s.makerReady() {
+			ctx, cancel := context.WithTimeout(r.Context(), makerCheckTimeout)
+			err := s.Keys.EnsureInstallation(ctx)
+			cancel()
+			if err != nil && !errors.Is(err, makerkey.ErrNotInstalled) {
+				s.logger().Warn("coder.project", "step", "installation", "err", err.Error())
+				writeJSON(w, 502, map[string]string{"error": "couldn't ask GitHub where the maker App is installed: " + err.Error()})
+				return
+			}
+		}
 		if !s.projectsOn() {
 			writeJSON(w, 503, map[string]string{"error": "new projects are off: " + s.projectsOff()})
 			return
@@ -89,8 +102,23 @@ func (s Service) registerProjects(mux *http.ServeMux) {
 
 // projectsOff says why POST /projects answers 503.
 func (s Service) projectsOff() string {
-	if s.Projects != nil && !s.Projects.Maker.App.HasKey() {
-		return "the maker App has no key: paste one on the dashboard's Coding setup page, or set CODER_MAKER_APP_KEY"
+	if s.Projects != nil {
+		app := s.Projects.Maker.App
+		id, inst := app.IDs()
+		switch {
+		case id == "":
+			return "no maker App yet: create it on the dashboard's Coding setup page, or with make coder-maker-app and a deploy"
+		case !app.HasKey():
+			return "the maker App has no key: paste one on the dashboard's Coding setup page, or set CODER_MAKER_APP_KEY"
+		case inst == "":
+			name := "the maker App"
+			if s.Keys != nil {
+				if a := s.Keys.MadeApp(); a != nil {
+					name += " " + a.Slug
+				}
+			}
+			return name + " isn't installed on " + s.Projects.Maker.Owner + " yet: install it on GitHub (All repositories), then Check on GitHub on the dashboard's Coding setup page"
+		}
 	}
 	if s.ProjectsOff != "" {
 		return s.ProjectsOff
@@ -98,9 +126,24 @@ func (s Service) projectsOff() string {
 	return "the maker App is not configured"
 }
 
-// projectsOn says new projects can be made now: a maker App with a key.
+// projectsOn says new projects can be made now: a maker App with a key
+// and an installation.
 func (s Service) projectsOn() bool {
-	return s.Projects != nil && s.Projects.Maker.App.HasKey()
+	if !s.makerReady() {
+		return false
+	}
+	_, inst := s.Projects.Maker.App.IDs()
+	return inst != ""
+}
+
+// makerReady says there is a maker App with a key: GitHub can be asked
+// about it, whether or not its installation is known yet.
+func (s Service) makerReady() bool {
+	if s.Projects == nil {
+		return false
+	}
+	id, _ := s.Projects.Maker.App.IDs()
+	return id != "" && s.Projects.Maker.App.HasKey()
 }
 
 // proposeFirstTask proposes a new project's first task as POST /propose

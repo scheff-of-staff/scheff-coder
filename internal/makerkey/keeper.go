@@ -29,13 +29,17 @@ var (
 	ErrRefused = errors.New("refused by GitHub")
 	ErrGitHub  = errors.New("GitHub out of reach")
 	ErrBusy    = errors.New("too many key requests")
+	// ErrNotInstalled is a maker App made from the dashboard that isn't
+	// installed on the organisation yet: new projects wait for it.
+	ErrNotInstalled = errors.New("the maker App is not installed")
 )
 
 // Error is a refusal: its kind (errors.Is) and its words.
 type Error struct {
-	Kind error
-	Msg  string
-	wait time.Duration
+	Kind  error
+	Msg   string
+	wait  time.Duration
+	stray *Stray
 }
 
 func (e *Error) Error() string { return e.Msg }
@@ -65,11 +69,26 @@ const (
 // or one set from the dashboard and kept in Store, which wins. It
 // replaces the key in the App in place, so a new project being made
 // carries on with the new one: GitHub said it is the same App's.
+//
+// It keeps the maker App itself too, when one was made from the
+// dashboard (app.go): that App, its key and its installation win over
+// the deploy's, and removing it goes back to the deploy's.
 type Keeper struct {
 	App    *github.App
 	Deploy *rsa.PrivateKey // the deploy's key (CODER_MAKER_APP_KEY); nil when it has none
 	Store  *Store          // nil: key changes are off, and Off says why
 	Off    string
+	// Owner is the organisation new projects are made in
+	// (new_repo_owner): an App made from the dashboard must be on it.
+	Owner string
+	// CodingID is the coding App's id: an App made from the dashboard
+	// must be another.
+	CodingID string
+	// DeployID and DeployInstallation are the deploy's maker App
+	// (CODER_MAKER_APP_ID, CODER_MAKER_INSTALLATION_ID), "" when the
+	// deploy names none. Both empty: the App's ids when Start first runs.
+	DeployID           string
+	DeployInstallation string
 	// Dir is the data folder, to say so when Store is nil and a key set
 	// from the dashboard is stored there all the same.
 	Dir    string
@@ -78,14 +97,19 @@ type Keeper struct {
 	Logger *slog.Logger
 	Now    func() time.Time
 
-	writing  sync.Mutex // one change at a time, GitHub's answer included
-	mu       sync.Mutex // the fields below
-	source   string     // SourceDashboard, SourceDeploy, or "" for no key
-	current  *Sealed    // the dashboard's key, when it is in use
-	prev     *Sealed    // the dashboard key it replaced, until GitHub refuses that one
-	deployFP string
-	problem  string
-	recent   []time.Time
+	writing    sync.Mutex // one change at a time, GitHub's answer included
+	mu         sync.Mutex // the fields below
+	source     string     // SourceDashboard, SourceDeploy, or "" for no key
+	current    *Sealed    // the dashboard's key, when it is in use
+	prev       *Sealed    // the dashboard key it replaced, until GitHub refuses that one
+	deployFP   string
+	problem    string
+	recent     []time.Time
+	resolved   bool       // deployID and deployInst are set
+	deployID   string     // the deploy's maker App, "" for none
+	deployInst string     // and its installation
+	app        *AppRecord // the App made from the dashboard, when it is in use
+	appID      string     // and its id
 }
 
 func (k *Keeper) now() time.Time {
@@ -102,22 +126,28 @@ func (k *Keeper) log() *slog.Logger {
 	return slog.Default()
 }
 
-// Start puts the key in use as the service starts: the one set from the
-// dashboard when it is stored for this App and opens with the seal,
-// else the deploy's. GitHub isn't asked: Check on GitHub does that.
+// Start puts the maker App and its key in use as the service starts:
+// an App made from the dashboard when it is stored and its key opens
+// with the seal; else the deploy's App, with the key set from the
+// dashboard when it is stored for that App and opens, else the deploy's
+// key. GitHub isn't asked: Check on GitHub does that.
 func (k *Keeper) Start() {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	k.deployFP = github.Fingerprint(k.Deploy)
-	k.source, k.current, k.prev, k.problem = "", nil, nil, ""
-	if k.Deploy != nil {
-		k.source = SourceDeploy
+	if !k.resolved {
+		k.deployID, k.deployInst = k.DeployID, k.DeployInstallation
+		if k.deployID == "" && k.deployInst == "" {
+			k.deployID, k.deployInst = k.App.IDs()
+		}
+		k.resolved = true
 	}
-	k.App.SetKey(k.Deploy)
+	k.deployFP = github.Fingerprint(k.Deploy)
+	k.current, k.prev, k.problem = nil, nil, ""
+	k.useDeployLocked()
 	switch {
 	case k.Store == nil:
 		if k.Dir != "" && Stranded(k.Dir) {
-			k.problem = "a key set from the dashboard is stored, but " + k.offReason() + k.fallback()
+			k.problem = "a key or a maker App set from the dashboard is stored, but " + k.offReason() + k.fallback()
 		}
 	default:
 		rec, err := k.Store.Load()
@@ -125,8 +155,21 @@ func (k *Keeper) Start() {
 		case err != nil:
 			k.problem = "the key set from the dashboard can't be read (" + err.Error() + ")" + k.fallback()
 		case rec == nil || rec.Key == nil:
-		case rec.AppID != k.App.ID:
-			k.problem = fmt.Sprintf("the key set from the dashboard is for App %s, but the deploy names App %s%s", rec.AppID, k.App.ID, k.fallback())
+		case rec.App != nil:
+			key, err := k.Store.Unseal(rec.AppID, rec.Key)
+			if err != nil {
+				k.problem = "the maker App " + rec.App.Slug + " made on the dashboard has a key that doesn't open with this CODER_MAKER_KEY_SEAL (was it changed?)" + k.appFallback()
+				break
+			}
+			a := *rec.App
+			k.App.SetApp(rec.AppID, a.Installation, key)
+			k.source, k.current, k.prev, k.app, k.appID = SourceDashboard, rec.Key, rec.Previous, &a, rec.AppID
+		case rec.AppID != k.deployID:
+			names := "names App " + k.deployID
+			if k.deployID == "" {
+				names = "names no maker App"
+			}
+			k.problem = fmt.Sprintf("the key set from the dashboard is for App %s, but the deploy %s%s", rec.AppID, names, k.fallback())
 		default:
 			key, err := k.Store.Unseal(rec.AppID, rec.Key)
 			if err != nil {
@@ -140,7 +183,37 @@ func (k *Keeper) Start() {
 	if k.problem != "" {
 		k.log().Warn("coder.maker_key_set_aside", "reason", k.problem)
 	}
-	k.log().Info("coder.maker_key_in_use", "source", k.source, "fingerprint", k.inUseLocked(), "writes", k.writesLocked())
+	id, inst := k.App.IDs()
+	k.log().Info("coder.maker_key_in_use", "source", k.source, "fingerprint", k.inUseLocked(), "writes", k.writesLocked(),
+		"app", id, "app_source", k.appSourceLocked(), "installation", inst)
+}
+
+// useDeployLocked puts the deploy's App and key in use.
+func (k *Keeper) useDeployLocked() {
+	k.App.SetApp(k.deployID, k.deployInst, k.Deploy)
+	k.source, k.app, k.appID = "", nil, ""
+	if k.Deploy != nil {
+		k.source = SourceDeploy
+	}
+}
+
+// appSourceLocked is where the maker App in use came from: SourceDashboard,
+// SourceDeploy, or "" for none.
+func (k *Keeper) appSourceLocked() string {
+	switch id, _ := k.App.IDs(); {
+	case k.app != nil:
+		return SourceDashboard
+	case id != "":
+		return SourceDeploy
+	}
+	return ""
+}
+
+func (k *Keeper) appFallback() string {
+	if k.deployID != "" {
+		return "; the deploy's App " + k.deployID + " is in use"
+	}
+	return "; no maker App is in use"
 }
 
 func (k *Keeper) fallback() string {
@@ -185,12 +258,30 @@ type Status struct {
 	Writes      string // "on", or "off: " and why
 	Problem     string // a stored key set aside, and why
 	History     []Entry
+
+	// The maker App in use: where it came from (SourceDashboard,
+	// SourceDeploy, or "" for none), the App made from the dashboard when
+	// it is that one, its id and installation, the deploy's App, and
+	// whether an App can be made from the dashboard ("on", or "off: " and
+	// why).
+	AppSource    string
+	App          *AppRecord
+	AppID        string
+	Installation string
+	DeployApp    string
+	AppWrites    string
 }
 
 // Status says which key is in use and what changed it lately.
 func (k *Keeper) Status() Status {
 	k.mu.Lock()
-	st := Status{Source: k.source, Fingerprint: k.inUseLocked(), Deploy: k.deployFP, Writes: k.writesLocked(), Problem: k.problem}
+	st := Status{Source: k.source, Fingerprint: k.inUseLocked(), Deploy: k.deployFP, Writes: k.writesLocked(), Problem: k.problem,
+		AppSource: k.appSourceLocked(), DeployApp: k.deployID, AppWrites: k.appWritesLocked()}
+	st.AppID, st.Installation = k.App.IDs()
+	if k.app != nil {
+		a := *k.app
+		st.App = &a
+	}
 	if k.current != nil {
 		st.SetAt, st.SetBy = k.current.SetAt, k.current.SetBy
 	}
@@ -269,6 +360,9 @@ func (k *Keeper) Replace(ctx context.Context, req Request) (Result, error) {
 	if k.Store == nil {
 		return Result{}, fail(ErrOff, "key changes are off: %s", k.offReason())
 	}
+	if id, _ := k.App.IDs(); id == "" {
+		return Result{}, fail(ErrNothing, "there is no maker App yet to set a key for: make it on the Coding setup page first")
+	}
 	if err := k.allow(); err != nil {
 		return Result{}, err
 	}
@@ -286,6 +380,10 @@ func (k *Keeper) Replace(ctx context.Context, req Request) (Result, error) {
 	k.mu.Lock()
 	inUse := k.inUseLocked()
 	k.mu.Unlock()
+	id, _ := k.App.IDs()
+	if id == "" {
+		return Result{}, fail(ErrNothing, "there is no maker App yet to set a key for: make it on the Coding setup page first")
+	}
 	if fp == inUse {
 		return Result{}, fail(ErrNothing, "this is the key in use already (%s)", fp)
 	}
@@ -295,14 +393,14 @@ func (k *Keeper) Replace(ctx context.Context, req Request) (Result, error) {
 	info, err := k.App.IdentityWith(ctx, key)
 	switch {
 	case github.Refused(err):
-		reason := "GitHub didn't accept this key for App " + k.App.ID + ": it isn't one of that App's keys, or it was deleted on the App's page"
+		reason := "GitHub didn't accept this key for App " + id + ": it isn't one of that App's keys, or it was deleted on the App's page"
 		k.audit(Entry{Action: "refused", By: req.By, Fingerprint: fp, Reason: reason})
 		return Result{}, fail(ErrRefused, "%s", reason)
 	case err != nil:
 		k.log().Warn("coder.maker_key", "action", "replace", "ok", false, "step", "github", "by", req.By, "fingerprint", fp, "err", err.Error())
 		return Result{}, fail(ErrGitHub, "couldn't ask GitHub about this key: %s", err.Error())
-	case strconv.FormatInt(info.ID, 10) != k.App.ID:
-		reason := fmt.Sprintf("GitHub says this key is App %d's, not App %s's", info.ID, k.App.ID)
+	case strconv.FormatInt(info.ID, 10) != id:
+		reason := fmt.Sprintf("GitHub says this key is App %d's, not App %s's", info.ID, id)
 		k.audit(Entry{Action: "refused", By: req.By, Fingerprint: fp, Reason: reason})
 		return Result{}, fail(ErrRefused, "%s", reason)
 	}
@@ -311,7 +409,7 @@ func (k *Keeper) Replace(ctx context.Context, req Request) (Result, error) {
 		return res, nil
 	}
 
-	box, err := k.Store.Seal(k.App.ID, key, k.now(), req.By)
+	box, err := k.Store.Seal(id, key, k.now(), req.By)
 	if err != nil {
 		return Result{}, fmt.Errorf("sealing the key: %w", err)
 	}
@@ -320,7 +418,7 @@ func (k *Keeper) Replace(ctx context.Context, req Request) (Result, error) {
 	if k.source == SourceDashboard {
 		prev = k.current
 	}
-	if err := k.Store.Save(&Record{AppID: k.App.ID, Key: box, Previous: prev}); err != nil {
+	if err := k.Store.Save(&Record{AppID: id, Key: box, Previous: prev, App: k.appCopyLocked()}); err != nil {
 		k.mu.Unlock()
 		return Result{}, fmt.Errorf("storing the key: %w", err)
 	}
@@ -335,7 +433,9 @@ func (k *Keeper) Replace(ctx context.Context, req Request) (Result, error) {
 // Remove goes back to the deploy's key: the key set from the dashboard
 // is deleted from the data folder. confirm is its fingerprint, as the
 // page showed it. Without a deploy key the App is left with none, and
-// new projects stop until a key comes.
+// new projects stop until a key comes. With an App made from the
+// dashboard in use, it goes back to the deploy's App and key the same
+// way (the App stays on GitHub, to delete there), or to no App.
 func (k *Keeper) Remove(by, confirm string) (Result, error) {
 	if k.Store == nil {
 		return Result{}, fail(ErrOff, "key changes are off: %s", k.offReason())
@@ -362,14 +462,23 @@ func (k *Keeper) Remove(by, confirm string) (Result, error) {
 		k.mu.Unlock()
 		return Result{}, fmt.Errorf("removing the stored key: %w", err)
 	}
-	k.App.SetKey(k.Deploy)
-	k.source, k.current, k.prev = "", nil, nil
-	if k.Deploy != nil {
-		k.source = SourceDeploy
+	e := Entry{Action: "remove", By: by, Previous: cur, OK: true}
+	if k.app != nil {
+		e.App, e.Slug = k.appID, k.app.Slug
+		e.Reason = "the maker App " + k.app.Slug + " made on the dashboard is no longer used (it stays on GitHub); " + strings.TrimPrefix(k.appFallback(), "; ")
+		k.useDeployLocked()
+	} else {
+		k.App.SetKey(k.Deploy)
+		k.source = ""
+		if k.Deploy != nil {
+			k.source = SourceDeploy
+		}
 	}
+	k.current, k.prev = nil, nil
 	deploy := k.deployFP
 	k.mu.Unlock()
-	k.audit(Entry{Action: "remove", By: by, Fingerprint: deploy, Previous: cur, OK: true})
+	e.Fingerprint = deploy
+	k.audit(e)
 	return Result{Changed: true, InUse: deploy, Previous: cur}, nil
 }
 
@@ -391,12 +500,13 @@ type Held struct {
 // deleted; the deploy's key is the deploy's, and only reported.
 func (k *Keeper) CheckHeld(ctx context.Context) []Held {
 	k.mu.Lock()
-	prev, dashboard := k.prev, k.source == SourceDashboard
+	prev, dashboard, deployID := k.prev, k.source == SourceDashboard, k.deployID
 	k.mu.Unlock()
+	id, _ := k.App.IDs()
 	out := []Held{}
 	if prev != nil && k.Store != nil {
 		h := Held{Role: "previous", Fingerprint: prev.Fingerprint}
-		key, err := k.Store.Unseal(k.App.ID, prev)
+		key, err := k.Store.Unseal(id, prev)
 		if err != nil {
 			h.Err = "the service's copy doesn't open: " + err.Error()
 		} else {
@@ -412,9 +522,10 @@ func (k *Keeper) CheckHeld(ctx context.Context) []Held {
 		}
 		out = append(out, h)
 	}
-	if dashboard && k.Deploy != nil {
+	if dashboard && k.Deploy != nil && deployID != "" {
+		// Asked as the deploy's App, which need not be the one in use.
 		h := Held{Role: "deploy", Fingerprint: k.deployFP}
-		_, err := k.App.IdentityWith(ctx, k.Deploy)
+		_, err := k.App.IdentityAs(ctx, deployID, k.Deploy)
 		switch {
 		case err == nil:
 			h.Accepted = true
@@ -436,7 +547,8 @@ func (k *Keeper) dropPrevious(prev *Sealed) bool {
 		k.mu.Unlock()
 		return false
 	}
-	if err := k.Store.Save(&Record{AppID: k.App.ID, Key: k.current}); err != nil {
+	id, _ := k.App.IDs()
+	if err := k.Store.Save(&Record{AppID: id, Key: k.current, App: k.appCopyLocked()}); err != nil {
 		k.mu.Unlock()
 		k.log().Error("coder.maker_key", "action", "previous-revoked", "ok", false, "err", err.Error())
 		return false
@@ -450,8 +562,13 @@ func (k *Keeper) dropPrevious(prev *Sealed) bool {
 // audit writes e to the log and to the audit file.
 func (k *Keeper) audit(e Entry) {
 	e.At = k.now().UTC().Format(time.RFC3339)
-	e.App = k.App.ID
+	if e.App == "" {
+		e.App, _ = k.App.IDs()
+	}
 	attrs := []any{"action", e.Action, "by", e.By, "app", e.App, "fingerprint", e.Fingerprint, "previous", e.Previous, "ok", e.OK}
+	if e.Slug != "" {
+		attrs = append(attrs, "slug", e.Slug)
+	}
 	if e.Reason != "" {
 		attrs = append(attrs, "reason", e.Reason)
 	}
@@ -465,4 +582,14 @@ func (k *Keeper) audit(e Entry) {
 			k.log().Error("coder.maker_key_audit", "err", err.Error())
 		}
 	}
+}
+
+// appCopyLocked is a copy of the App made from the dashboard, for a
+// record; nil when the deploy's App is in use.
+func (k *Keeper) appCopyLocked() *AppRecord {
+	if k.app == nil {
+		return nil
+	}
+	a := *k.app
+	return &a
 }

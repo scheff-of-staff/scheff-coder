@@ -72,7 +72,8 @@ func (m *Maker) token(ctx context.Context, name string, perms map[string]string)
 	if name != "" {
 		repos = []string{name}
 	}
-	return m.App.mint(ctx, m.App.InstallationID, repos, perms)
+	_, inst := m.App.IDs()
+	return m.App.mint(ctx, inst, repos, perms)
 }
 
 func notFound(err error) bool {

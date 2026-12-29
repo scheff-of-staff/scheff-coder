@@ -40,15 +40,17 @@ type App struct {
 	Installations  map[string]string
 	InstallationID string
 	// Key is the key the App signs with. Once the App is in use, change
-	// it with SetKey: the maker App's key can be replaced from the
-	// dashboard while a new project is being made.
+	// ID, InstallationID and Key only with SetApp, SetInstallation and
+	// SetKey, and read them with IDs and CurrentKey: the maker App can be
+	// replaced from the dashboard, key and all, while a new project is
+	// being made.
 	Key       *rsa.PrivateKey
 	BaseURL   string // https://api.github.com unless a test says otherwise
 	HTTP      *http.Client
 	Now       func() time.Time
 	UserAgent string
 
-	mu sync.RWMutex // guards Key
+	mu sync.RWMutex // guards ID, InstallationID and Key
 }
 
 // SetKey replaces the key the App signs with: every JWT from now on is
@@ -57,6 +59,29 @@ func (a *App) SetKey(k *rsa.PrivateKey) {
 	a.mu.Lock()
 	a.Key = k
 	a.mu.Unlock()
+}
+
+// SetApp makes the App another one: its id, its installation ("" until
+// it is found) and its key change together, so no token is ever one
+// App's id signed with the other's key.
+func (a *App) SetApp(id, installation string, k *rsa.PrivateKey) {
+	a.mu.Lock()
+	a.ID, a.InstallationID, a.Key = id, installation, k
+	a.mu.Unlock()
+}
+
+// SetInstallation records the installation the App's tokens come from.
+func (a *App) SetInstallation(id string) {
+	a.mu.Lock()
+	a.InstallationID = id
+	a.mu.Unlock()
+}
+
+// IDs is the App's id and its installation now.
+func (a *App) IDs() (id, installation string) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.ID, a.InstallationID
 }
 
 // CurrentKey is the key the App signs with now, or nil.
@@ -131,8 +156,8 @@ func (a *App) InstallationFor(repo string) (string, error) {
 	if id := a.Installations[strings.ToLower(owner)]; id != "" {
 		return id, nil
 	}
-	if a.InstallationID != "" {
-		return a.InstallationID, nil
+	if _, inst := a.IDs(); inst != "" {
+		return inst, nil
 	}
 	return "", fmt.Errorf("github app: no installation for %s: install the App there and add %s=<installation id> to CODER_GITHUB_INSTALLATIONS", owner, owner)
 }
@@ -179,18 +204,30 @@ func ParseKey(text string) (*rsa.PrivateKey, error) {
 }
 
 // JWT is the App's own token: RS256, issued by the App id, valid nine
-// minutes, with a minute of clock slack.
-func (a *App) JWT() (string, error) { return a.jwtWith(a.CurrentKey()) }
+// minutes, with a minute of clock slack. The id and the key are read
+// together: SetApp changes both at once.
+func (a *App) JWT() (string, error) {
+	a.mu.RLock()
+	id, key := a.ID, a.Key
+	a.mu.RUnlock()
+	return a.jwtFor(id, key)
+}
 
 // jwtWith is the App's JWT signed with key, which may not be the App's
 // own: IdentityWith asks GitHub whether it is one of the App's keys.
 func (a *App) jwtWith(key *rsa.PrivateKey) (string, error) {
-	if key == nil || a.ID == "" {
+	id, _ := a.IDs()
+	return a.jwtFor(id, key)
+}
+
+// jwtFor is a JWT issued by App id, signed with key.
+func (a *App) jwtFor(id string, key *rsa.PrivateKey) (string, error) {
+	if key == nil || id == "" {
 		return "", errors.New("github app: id and key are required")
 	}
 	now := a.now()
 	header, _ := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT"})
-	claims, _ := json.Marshal(map[string]any{"iss": a.ID, "iat": now.Unix() - 60, "exp": now.Unix() + 9*60})
+	claims, _ := json.Marshal(map[string]any{"iss": id, "iat": now.Unix() - 60, "exp": now.Unix() + 9*60})
 	signing := base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(claims)
 	sum := sha256.Sum256([]byte(signing))
 	sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, sum[:])
@@ -339,6 +376,12 @@ func AuthHeader(token string) string {
 }
 
 func (a *App) do(ctx context.Context, auth, method, path string, body, out any, secrets []string) error {
+	return a.doShown(ctx, auth, method, path, path, body, out, secrets)
+}
+
+// doShown is do with the path errors name: a path that carries a secret
+// (a manifest code) is shown without it. An empty auth sends none.
+func (a *App) doShown(ctx context.Context, auth, method, path, shown string, body, out any, secrets []string) error {
 	var reader io.Reader = http.NoBody
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -353,9 +396,11 @@ func (a *App) do(ctx context.Context, auth, method, path string, body, out any, 
 	}
 	req, err := http.NewRequestWithContext(ctx, method, strings.TrimRight(base, "/")+path, reader)
 	if err != nil {
-		return fmt.Errorf("%w: %s %s: %v", ErrGitHub, method, path, scrub(err.Error(), secrets))
+		return fmt.Errorf("%w: %s %s: %v", ErrGitHub, method, shown, scrub(err.Error(), secrets))
 	}
-	req.Header.Set("Authorization", auth)
+	if auth != "" {
+		req.Header.Set("Authorization", auth)
+	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	if body != nil {
@@ -368,16 +413,16 @@ func (a *App) do(ctx context.Context, auth, method, path string, body, out any, 
 	req.Header.Set("User-Agent", ua)
 	res, err := a.client().Do(req)
 	if err != nil {
-		return fmt.Errorf("%w: %s %s: %v", ErrGitHub, method, path, scrub(err.Error(), secrets))
+		return fmt.Errorf("%w: %s %s: %v", ErrGitHub, method, shown, scrub(err.Error(), secrets))
 	}
 	defer res.Body.Close()
 	answer, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if res.StatusCode < 200 || res.StatusCode > 299 {
-		return &statusError{method: method, path: path, code: res.StatusCode, answer: string(answer), shown: scrub(cut(string(answer), 200), secrets)}
+		return &statusError{method: method, path: shown, code: res.StatusCode, answer: string(answer), shown: scrub(cut(string(answer), 200), secrets)}
 	}
 	if out != nil {
 		if err := json.Unmarshal(answer, out); err != nil {
-			return fmt.Errorf("%w: %s %s answered with something other than JSON", ErrGitHub, method, path)
+			return fmt.Errorf("%w: %s %s answered with something other than JSON", ErrGitHub, method, shown)
 		}
 	}
 	return nil
